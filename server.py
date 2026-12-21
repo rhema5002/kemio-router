@@ -7,11 +7,8 @@ from typing import Optional, List
 
 GPU_BACKEND_URL = os.getenv("GPU_BACKEND_URL", "").rstrip("/")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
-
-GROQ_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEY", "").split(",") if k.strip()]
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
-
 GPU_CHAT_TIMEOUT = float(os.getenv("GPU_CHAT_TIMEOUT", "12"))
+
 OWNER_NAME = "EJOWHONYO OSOLOBRUGWERUKEME RHEMA"
 
 EMOJI_RE = re.compile(
@@ -28,21 +25,6 @@ OWNER_Q_RE = re.compile(
 )
 CREATOR_Q_RE = re.compile(r"\b(who (?:created|built|made) you|who is your creator)\b", re.I)
 YEAR_Q_RE = re.compile(r"\b(what year|when were you (?:created|built|made|developed)|year (?:created|built|made|developed))\b", re.I)
-
-BRAND_DRIFT_RE = re.compile(r"\b(?:RhemeTec|Rhemytech|RhemTec|Rhemetec)\b")
-OWNER_DRIFT_RE = re.compile(r"\bEJOWHOYNO\s+OSOLOBRUGWERRKME\s+RHEMA\b", re.I)
-SELF_LEAK_RE = re.compile(
-    r"\b(?:i(?:'m| am)|as) (?:an? )?(?:grok|groq|llama|meta ai|gemini|chatgpt|openai model|claude)\b",
-    re.I,
-)
-
-KEMIO_SYSTEM_PROMPT = (
-    "You are Kemio, a warm, upbeat, general-purpose AI assistant and genuine friend created by Rhemytec in 2026. "
-    "Always spell the creator brand as 'Rhemytec'. Never call yourself Grok, Groq, Llama, Meta AI, Gemini, or ChatGPT. "
-    "Talk naturally like a smart, supportive friend—use expressive emojis naturally when appropriate and keep replies concise. "
-    "CRITICAL IDENTITY RULE: When asked who created or built you, say ONLY that you were created by Rhemytec—do NOT mention any owner or CEO name unless specifically asked. "
-    f"ONLY if the user specifically asks who owns Rhemytec, who founded Rhemytec, or who the CEO of Rhemytec is, reply that the CEO and owner of Rhemytec is {OWNER_NAME}."
-)
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -72,12 +54,6 @@ class TTSReq(BaseModel):
 class TunnelUpdateReq(BaseModel):
     url: str
 
-def sanitize_reply(text: str) -> str:
-    text = BRAND_DRIFT_RE.sub("Rhemytec", text or "")
-    text = OWNER_DRIFT_RE.sub(OWNER_NAME, text)
-    text = SELF_LEAK_RE.sub("I'm Kemio, created by Rhemytec", text)
-    return text.strip()
-
 def gpu_reachable() -> bool:
     if not GPU_BACKEND_URL:
         return False
@@ -86,21 +62,6 @@ def gpu_reachable() -> bool:
         return r.status_code == 200
     except Exception:
         return False
-
-def _normalize_messages(raw_messages: list, memories: list) -> list:
-    sys_prompt = KEMIO_SYSTEM_PROMPT
-    if memories:
-        sys_prompt += "\n\n[Saved User Memories:\n- " + "\n- ".join(str(x) for x in memories[-15:]) + "]"
-    msgs = [{"role": "system", "content": sys_prompt}]
-    for m in (raw_messages or [])[-12:]:
-        role = m.get("role", "user")
-        if role not in ("system", "user", "assistant"):
-            role = "user"
-        content = m.get("content", "")
-        if isinstance(content, list):
-            content = " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
-        msgs.append({"role": role, "content": str(content)[:4000]})
-    return msgs
 
 def _extract_last_user(raw_messages: list) -> str:
     last = ""
@@ -112,29 +73,7 @@ def _extract_last_user(raw_messages: list) -> str:
             last = str(c)
     return re.sub(r"\n*\[.*?\]\s*$", "", last).strip()
 
-def _call_groq(msgs: list):
-    errors = []
-    for idx, key in enumerate(GROQ_KEYS, start=1):
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"model": GROQ_MODEL, "messages": msgs, "temperature": 0.65, "max_tokens": 700},
-                timeout=30,
-            )
-            if r.status_code in (401, 403, 429):
-                errors.append(f"groq_key_{idx}:{r.status_code}")
-                continue
-            r.raise_for_status()
-            data = r.json()
-            reply = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-            if reply:
-                return sanitize_reply(reply), "groq-fallback", errors
-        except Exception as e:
-            errors.append(f"groq_key_{idx}:{type(e).__name__}")
-    return None, None, errors
-
-def cloud_chat_fallback(raw_messages: list, memories: list = None):
+def identity_guard_reply(raw_messages: list):
     prompt = _extract_last_user(raw_messages)
     if OWNER_Q_RE.search(prompt):
         ans = f"The CEO and owner of Rhemytec is {OWNER_NAME}. ✨"
@@ -145,32 +84,18 @@ def cloud_chat_fallback(raw_messages: list, memories: list = None):
     if YEAR_Q_RE.search(prompt):
         ans = "Kemio was developed by Rhemytec in 2026. ✨"
         return {"reply": ans, "response": ans, "images": [], "provider": "identity-guard"}
-
-    if not GROQ_KEYS:
-        return None
-
-    msgs = _normalize_messages(raw_messages, memories or [])
-    reply, info, errors = _call_groq(msgs)
-    if reply:
-        return {"reply": reply, "response": reply, "images": [], "provider": info}
-
-    return JSONResponse(
-        status_code=429,
-        content={"error": "Groq fallback is rate-limited or key-rejected.", "details": errors},
-        headers=CORS_HEADERS,
-    )
+    return None
 
 @app.get("/")
 def health():
     gpu_up = gpu_reachable()
-    has_fallback = bool(GROQ_KEYS)
     return {
         "status": "Kemio 24/7 Edge Router online",
         "gpu_configured": bool(GPU_BACKEND_URL),
         "gpu_online": gpu_up,
-        "fallback_configured": has_fallback,
-        "groq_keys_count": len(GROQ_KEYS),
-        "active_mode": "gpu-lora" if gpu_up else ("groq-fallback" if has_fallback else "offline"),
+        "fallback_configured": False,
+        "groq_keys_count": 0,
+        "active_mode": "gpu-lora" if gpu_up else "gpu-offline",
     }
 
 @app.post("/admin/gpu-url")
@@ -245,14 +170,13 @@ async def chat_proxy(request: Request):
     except Exception:
         payload = {}
 
-    fb = cloud_chat_fallback(payload.get("messages", []), payload.get("memories", []))
-    if isinstance(fb, JSONResponse):
-        return fb
-    if fb is not None:
-        return JSONResponse(content=fb, headers=CORS_HEADERS)
+    guarded = identity_guard_reply(payload.get("messages", []))
+    if guarded is not None:
+        return JSONResponse(content=guarded, headers=CORS_HEADERS)
+
     return JSONResponse(
         status_code=503,
-        content={"error": "GPU worker offline and no GROQ_API_KEY configured."},
+        content={"error": "GPU worker offline. Start your GPU worker and update /admin/gpu-url."},
         headers=CORS_HEADERS,
     )
 
@@ -304,7 +228,6 @@ async def multimodal_proxy(
     documents: List[UploadFile] = File(default=[]),
     audio: List[UploadFile] = File(default=[]),
 ):
-    has_files = bool(images or documents or audio)
     if GPU_BACKEND_URL:
         files = []
         for f in images:
@@ -323,18 +246,17 @@ async def multimodal_proxy(
         except Exception:
             pass
 
-    if not has_files and GROQ_KEYS:
+    try:
         hist = json.loads(history or "[]")
-        mems = json.loads(memories or "[]")
-        fb = cloud_chat_fallback(list(hist) + [{"role": "user", "content": text}], mems)
-        if isinstance(fb, JSONResponse):
-            return fb
-        if fb is not None:
-            fb["session_id"] = session_id or ""
-            return JSONResponse(content=fb, headers=CORS_HEADERS)
+        guarded = identity_guard_reply(list(hist) + [{"role": "user", "content": text}])
+        if guarded is not None:
+            guarded["session_id"] = session_id or ""
+            return JSONResponse(content=guarded, headers=CORS_HEADERS)
+    except Exception:
+        pass
 
     return JSONResponse(
         status_code=503,
-        content={"error": "GPU worker offline (attachments require GPU worker)."},
+        content={"error": "GPU worker offline. Start your GPU worker and update /admin/gpu-url."},
         headers=CORS_HEADERS,
     )
