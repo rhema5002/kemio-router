@@ -1,0 +1,155 @@
+import io, os, re, requests, edge_tts
+from fastapi import FastAPI, Request, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, JSONResponse, Response
+from pydantic import BaseModel
+from typing import Optional, List
+
+GPU_BACKEND_URL = os.getenv("GPU_BACKEND_URL", "").rstrip("/")
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+
+EMOJI_RE = re.compile(
+    "[\U0001F1E0-\U0001F1FF\U0001F300-\U0001F5FF\U0001F600-\U0001F64F"
+    "\U0001F680-\U0001F6FF\U0001F700-\U0001F77F\U0001F780-\U0001F7FF"
+    "\U0001F800-\U0001F8FF\U0001F900-\U0001F9FF\U0001FA00-\U0001FAFF"
+    "\U00002702-\U000027B0\U000024C2-\U0001F251\uFE0F\u200D]+",
+    flags=re.UNICODE,
+)
+
+app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+class TTSReq(BaseModel):
+    text: str
+    voice: Optional[str] = "en-US-AriaNeural"
+    speed: Optional[float] = 1.0
+
+class TunnelUpdateReq(BaseModel):
+    url: str
+
+def gpu_reachable() -> bool:
+    if not GPU_BACKEND_URL:
+        return False
+    try:
+        r = requests.get(f"{GPU_BACKEND_URL}/", timeout=4)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+@app.get("/")
+def health():
+    return {
+        "status": "Kemio 24/7 Edge Router online",
+        "gpu_configured": bool(GPU_BACKEND_URL),
+        "gpu_online": gpu_reachable(),
+    }
+
+@app.post("/admin/gpu-url")
+def set_gpu_url(req: TunnelUpdateReq, request: Request):
+    global GPU_BACKEND_URL
+    if ADMIN_TOKEN and request.headers.get("x-admin-token") != ADMIN_TOKEN:
+        return JSONResponse(status_code=401, content={"error": "Unauthorized"})
+    url = (req.url or "").strip().rstrip("/")
+    if not re.match(r"^https://[a-z0-9.-]+\.trycloudflare\.com$|^https://", url):
+        return JSONResponse(status_code=400, content={"error": "Invalid URL"})
+    GPU_BACKEND_URL = url
+    return {"ok": True, "gpu_backend_url": GPU_BACKEND_URL}
+
+@app.get("/proxy/image")
+async def proxy_image(url: str):
+    if not re.match(r"^https?://", url or ""):
+        return JSONResponse(status_code=400, content={"error": "Invalid URL"})
+    try:
+        r = requests.get(
+            url,
+            timeout=8,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*,*/*;q=0.8"},
+            allow_redirects=True,
+        )
+        ctype = (r.headers.get("content-type") or "").lower()
+        if r.status_code != 200 or not ctype.startswith("image/"):
+            return JSONResponse(status_code=502, content={"error": "Blocked or non-image response"})
+        return StreamingResponse(io.BytesIO(r.content), media_type=ctype.split(";")[0])
+    except Exception:
+        return JSONResponse(status_code=502, content={"error": "Proxy fetch failed"})
+
+@app.post("/tts")
+async def tts_endpoint(req: TTSReq):
+    spoken = EMOJI_RE.sub("", req.text or "").strip() or "Done."
+    rate_pct = int(((req.speed or 1.0) - 1.0) * 100)
+    comm = edge_tts.Communicate(spoken, req.voice or "en-US-AriaNeural", rate=f"{rate_pct:+d}%")
+    buf = io.BytesIO()
+    async for chunk in comm.stream():
+        if chunk["type"] == "audio":
+            buf.write(chunk["data"])
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="audio/mpeg")
+
+async def forward_json(path: str, request: Request):
+    if not GPU_BACKEND_URL:
+        return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."})
+    try:
+        body = await request.body()
+        r = requests.post(
+            f"{GPU_BACKEND_URL}{path}",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            timeout=180,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as e:
+        return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"})
+
+@app.post("/chat")
+async def chat_proxy(request: Request):
+    return await forward_json("/chat", request)
+
+@app.post("/run/python")
+@app.post("/run/code")
+async def run_proxy(request: Request):
+    return await forward_json("/run/code", request)
+
+@app.post("/generate/image")
+async def gen_img_proxy(request: Request):
+    return await forward_json("/generate/image", request)
+
+@app.post("/generate/video")
+async def gen_vid_proxy(request: Request):
+    return await forward_json("/generate/video", request)
+
+@app.post("/generate/audio")
+async def gen_aud_proxy(request: Request):
+    return await forward_json("/generate/audio", request)
+
+@app.post("/chat/multimodal")
+async def multimodal_proxy(
+    text: str = Form(""),
+    history: str = Form("[]"),
+    memories: str = Form("[]"),
+    session_id: str = Form(""),
+    voice_reply: str = Form("false"),
+    images: List[UploadFile] = File(default=[]),
+    documents: List[UploadFile] = File(default=[]),
+    audio: List[UploadFile] = File(default=[]),
+):
+    if not GPU_BACKEND_URL:
+        return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."})
+    files = []
+    for f in images:
+        files.append(("images", (f.filename or "image.png", await f.read(), f.content_type or "application/octet-stream")))
+    for f in documents:
+        files.append(("documents", (f.filename or "doc.bin", await f.read(), f.content_type or "application/octet-stream")))
+    for f in audio:
+        files.append(("audio", (f.filename or "audio.wav", await f.read(), f.content_type or "application/octet-stream")))
+    data = {"text": text, "history": history, "memories": memories, "session_id": session_id, "voice_reply": voice_reply}
+    try:
+        r = requests.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files, timeout=240)
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as e:
+        return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"})
