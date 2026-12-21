@@ -44,6 +44,13 @@ KEMIO_SYSTEM_PROMPT = (
     f"ONLY if the user specifically asks who owns Rhemytec, who founded Rhemytec, or who the CEO of Rhemytec is, reply that the CEO and owner of Rhemytec is {OWNER_NAME}."
 )
 
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "*",
+    "Access-Control-Max-Age": "86400",
+}
+
 app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
@@ -52,6 +59,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.options("/{full_path:path}")
+async def preflight_handler(full_path: str):
+    return Response(status_code=204, headers=CORS_HEADERS)
 
 class TTSReq(BaseModel):
     text: str
@@ -146,6 +157,7 @@ def cloud_chat_fallback(raw_messages: list, memories: list = None):
     return JSONResponse(
         status_code=429,
         content={"error": "Groq fallback is rate-limited or key-rejected.", "details": errors},
+        headers=CORS_HEADERS,
     )
 
 @app.get("/")
@@ -165,17 +177,17 @@ def health():
 def set_gpu_url(req: TunnelUpdateReq, request: Request):
     global GPU_BACKEND_URL
     if ADMIN_TOKEN and request.headers.get("x-admin-token") != ADMIN_TOKEN:
-        return JSONResponse(status_code=401, content={"error": "Unauthorized"})
+        return JSONResponse(status_code=401, content={"error": "Unauthorized"}, headers=CORS_HEADERS)
     url = (req.url or "").strip().rstrip("/")
     if not re.match(r"^https://[a-z0-9.-]+\.trycloudflare\.com$|^https://", url):
-        return JSONResponse(status_code=400, content={"error": "Invalid URL"})
+        return JSONResponse(status_code=400, content={"error": "Invalid URL"}, headers=CORS_HEADERS)
     GPU_BACKEND_URL = url
     return {"ok": True, "gpu_backend_url": GPU_BACKEND_URL}
 
 @app.get("/proxy/image")
 async def proxy_image(url: str):
     if not re.match(r"^https?://", url or ""):
-        return JSONResponse(status_code=400, content={"error": "Invalid URL"})
+        return JSONResponse(status_code=400, content={"error": "Invalid URL"}, headers=CORS_HEADERS)
     try:
         r = requests.get(
             url,
@@ -185,10 +197,10 @@ async def proxy_image(url: str):
         )
         ctype = (r.headers.get("content-type") or "").lower()
         if r.status_code != 200 or not ctype.startswith("image/"):
-            return JSONResponse(status_code=502, content={"error": "Blocked or non-image response"})
-        return StreamingResponse(io.BytesIO(r.content), media_type=ctype.split(";")[0])
+            return JSONResponse(status_code=502, content={"error": "Blocked or non-image response"}, headers=CORS_HEADERS)
+        return StreamingResponse(io.BytesIO(r.content), media_type=ctype.split(";")[0], headers=CORS_HEADERS)
     except Exception:
-        return JSONResponse(status_code=502, content={"error": "Proxy fetch failed"})
+        return JSONResponse(status_code=502, content={"error": "Proxy fetch failed"}, headers=CORS_HEADERS)
 
 @app.post("/tts")
 async def tts_endpoint(req: TTSReq):
@@ -200,7 +212,7 @@ async def tts_endpoint(req: TTSReq):
         if chunk["type"] == "audio":
             buf.write(chunk["data"])
     buf.seek(0)
-    return StreamingResponse(buf, media_type="audio/mpeg")
+    return StreamingResponse(buf, media_type="audio/mpeg", headers=CORS_HEADERS)
 
 async def forward_json(path: str, request: Request, timeout: float = 180):
     if not GPU_BACKEND_URL:
@@ -215,7 +227,9 @@ async def forward_json(path: str, request: Request, timeout: float = 180):
         )
         if r.status_code >= 500:
             return None
-        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+        hdrs = dict(CORS_HEADERS)
+        hdrs["Content-Type"] = "application/json"
+        return Response(content=r.content, status_code=r.status_code, headers=hdrs)
     except Exception:
         return None
 
@@ -235,29 +249,49 @@ async def chat_proxy(request: Request):
     if isinstance(fb, JSONResponse):
         return fb
     if fb is not None:
-        return JSONResponse(content=fb)
-    return JSONResponse(status_code=503, content={"error": "GPU worker offline and no GROQ_API_KEY configured."})
+        return JSONResponse(content=fb, headers=CORS_HEADERS)
+    return JSONResponse(
+        status_code=503,
+        content={"error": "GPU worker offline and no GROQ_API_KEY configured."},
+        headers=CORS_HEADERS,
+    )
 
 @app.post("/run/python")
 @app.post("/run/code")
 async def run_proxy(request: Request):
     resp = await forward_json("/run/code", request)
-    return resp or JSONResponse(status_code=503, content={"error": "Code sandbox requires an active GPU worker."})
+    return resp or JSONResponse(
+        status_code=503,
+        content={"error": "Code sandbox requires an active GPU worker."},
+        headers=CORS_HEADERS,
+    )
 
 @app.post("/generate/image")
 async def gen_img_proxy(request: Request):
     resp = await forward_json("/generate/image", request)
-    return resp or JSONResponse(status_code=503, content={"error": "Image generation requires an active GPU worker."})
+    return resp or JSONResponse(
+        status_code=503,
+        content={"error": "Image generation requires an active GPU worker."},
+        headers=CORS_HEADERS,
+    )
 
 @app.post("/generate/video")
 async def gen_vid_proxy(request: Request):
     resp = await forward_json("/generate/video", request)
-    return resp or JSONResponse(status_code=503, content={"error": "Video generation requires an active GPU worker."})
+    return resp or JSONResponse(
+        status_code=503,
+        content={"error": "Video generation requires an active GPU worker."},
+        headers=CORS_HEADERS,
+    )
 
 @app.post("/generate/audio")
 async def gen_aud_proxy(request: Request):
     resp = await forward_json("/generate/audio", request)
-    return resp or JSONResponse(status_code=503, content={"error": "Audio generation requires an active GPU worker."})
+    return resp or JSONResponse(
+        status_code=503,
+        content={"error": "Audio generation requires an active GPU worker."},
+        headers=CORS_HEADERS,
+    )
 
 @app.post("/chat/multimodal")
 async def multimodal_proxy(
@@ -283,7 +317,9 @@ async def multimodal_proxy(
         try:
             r = requests.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files, timeout=240)
             if r.status_code < 500:
-                return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+                hdrs = dict(CORS_HEADERS)
+                hdrs["Content-Type"] = "application/json"
+                return Response(content=r.content, status_code=r.status_code, headers=hdrs)
         except Exception:
             pass
 
@@ -295,6 +331,10 @@ async def multimodal_proxy(
             return fb
         if fb is not None:
             fb["session_id"] = session_id or ""
-            return JSONResponse(content=fb)
+            return JSONResponse(content=fb, headers=CORS_HEADERS)
 
-    return JSONResponse(status_code=503, content={"error": "GPU worker offline (attachments require GPU worker)."})
+    return JSONResponse(
+        status_code=503,
+        content={"error": "GPU worker offline (attachments require GPU worker)."},
+        headers=CORS_HEADERS,
+    )
