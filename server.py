@@ -11,9 +11,6 @@ ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 GROQ_KEYS = [k.strip() for k in os.getenv("GROQ_API_KEY", "").split(",") if k.strip()]
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 
-GEMINI_KEYS = [k.strip() for k in os.getenv("GEMINI_API_KEY", "").split(",") if k.strip()]
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-
 GPU_CHAT_TIMEOUT = float(os.getenv("GPU_CHAT_TIMEOUT", "12"))
 OWNER_NAME = "EJOWHONYO OSOLOBRUGWERUKEME RHEMA"
 
@@ -105,8 +102,8 @@ def _extract_last_user(raw_messages: list) -> str:
     return re.sub(r"\n*\[.*?\]\s*$", "", last).strip()
 
 def _call_groq(msgs: list):
-    last_err = None
-    for key in GROQ_KEYS:
+    errors = []
+    for idx, key in enumerate(GROQ_KEYS, start=1):
         try:
             r = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
@@ -115,54 +112,16 @@ def _call_groq(msgs: list):
                 timeout=30,
             )
             if r.status_code in (401, 403, 429):
-                last_err = f"Groq status {r.status_code}"
+                errors.append(f"groq_key_{idx}:{r.status_code}")
                 continue
             r.raise_for_status()
             data = r.json()
             reply = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
             if reply:
-                return sanitize_reply(reply), "groq-fallback"
+                return sanitize_reply(reply), "groq-fallback", errors
         except Exception as e:
-            last_err = str(e)
-    return None, last_err
-
-def _call_gemini(msgs: list):
-    system_txt = ""
-    contents = []
-    for m in msgs:
-        if m["role"] == "system":
-            system_txt = m["content"]
-        else:
-            role = "model" if m["role"] == "assistant" else "user"
-            contents.append({"role": role, "parts": [{"text": m["content"]}]})
-    if not contents:
-        contents = [{"role": "user", "parts": [{"text": "Hello"}]}]
-
-    last_err = None
-    for key in GEMINI_KEYS:
-        try:
-            r = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={key}",
-                headers={"Content-Type": "application/json"},
-                json={
-                    "system_instruction": {"parts": [{"text": system_txt}]},
-                    "contents": contents,
-                    "generationConfig": {"temperature": 0.65, "maxOutputTokens": 700},
-                },
-                timeout=35,
-            )
-            if r.status_code in (401, 403, 429):
-                last_err = f"Gemini status {r.status_code}"
-                continue
-            r.raise_for_status()
-            data = r.json()
-            parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-            reply = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
-            if reply:
-                return sanitize_reply(reply), "gemini-fallback"
-        except Exception as e:
-            last_err = str(e)
-    return None, last_err
+            errors.append(f"groq_key_{idx}:{type(e).__name__}")
+    return None, None, errors
 
 def cloud_chat_fallback(raw_messages: list, memories: list = None):
     prompt = _extract_last_user(raw_messages)
@@ -176,38 +135,30 @@ def cloud_chat_fallback(raw_messages: list, memories: list = None):
         ans = "Kemio was developed by Rhemytec in 2026. ✨"
         return {"reply": ans, "response": ans, "images": [], "provider": "identity-guard"}
 
+    if not GROQ_KEYS:
+        return None
+
     msgs = _normalize_messages(raw_messages, memories or [])
-    errors = []
+    reply, info, errors = _call_groq(msgs)
+    if reply:
+        return {"reply": reply, "response": reply, "images": [], "provider": info}
 
-    if GROQ_KEYS:
-        reply, info = _call_groq(msgs)
-        if reply:
-            return {"reply": reply, "response": reply, "images": [], "provider": info}
-        errors.append(str(info))
-
-    if GEMINI_KEYS:
-        reply, info = _call_gemini(msgs)
-        if reply:
-            return {"reply": reply, "response": reply, "images": [], "provider": info}
-        errors.append(str(info))
-
-    if GROQ_KEYS or GEMINI_KEYS:
-        friendly = "I'm hitting temporary quota limits right now—give me a moment and try again! ✨"
-        return JSONResponse(status_code=429, content={"error": friendly, "details": errors})
-    return None
+    return JSONResponse(
+        status_code=429,
+        content={"error": "Groq fallback is rate-limited or key-rejected.", "details": errors},
+    )
 
 @app.get("/")
 def health():
     gpu_up = gpu_reachable()
-    has_fallback = bool(GROQ_KEYS or GEMINI_KEYS)
+    has_fallback = bool(GROQ_KEYS)
     return {
         "status": "Kemio 24/7 Edge Router online",
         "gpu_configured": bool(GPU_BACKEND_URL),
         "gpu_online": gpu_up,
         "fallback_configured": has_fallback,
         "groq_keys_count": len(GROQ_KEYS),
-        "gemini_keys_count": len(GEMINI_KEYS),
-        "active_mode": "gpu-lora" if gpu_up else ("cloud-fallback" if has_fallback else "offline"),
+        "active_mode": "gpu-lora" if gpu_up else ("groq-fallback" if has_fallback else "offline"),
     }
 
 @app.post("/admin/gpu-url")
@@ -285,7 +236,7 @@ async def chat_proxy(request: Request):
         return fb
     if fb is not None:
         return JSONResponse(content=fb)
-    return JSONResponse(status_code=503, content={"error": "GPU worker offline and no fallback API key configured."})
+    return JSONResponse(status_code=503, content={"error": "GPU worker offline and no GROQ_API_KEY configured."})
 
 @app.post("/run/python")
 @app.post("/run/code")
@@ -336,7 +287,7 @@ async def multimodal_proxy(
         except Exception:
             pass
 
-    if not has_files and (GROQ_KEYS or GEMINI_KEYS):
+    if not has_files and GROQ_KEYS:
         hist = json.loads(history or "[]")
         mems = json.loads(memories or "[]")
         fb = cloud_chat_fallback(list(hist) + [{"role": "user", "content": text}], mems)
