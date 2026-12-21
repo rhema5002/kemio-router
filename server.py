@@ -1,4 +1,4 @@
-import io, os, re, requests, edge_tts
+import io, json, os, re, requests, edge_tts
 from fastapi import FastAPI, Request, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, Response
@@ -7,6 +7,11 @@ from typing import Optional, List
 
 GPU_BACKEND_URL = os.getenv("GPU_BACKEND_URL", "").rstrip("/")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+GPU_CHAT_TIMEOUT = float(os.getenv("GPU_CHAT_TIMEOUT", "12"))
+
+OWNER_NAME = "EJOWHONYO OSOLOBRUGWERUKEME RHEMA"
 
 EMOJI_RE = re.compile(
     "[\U0001F1E0-\U0001F1FF\U0001F300-\U0001F5FF\U0001F600-\U0001F64F"
@@ -14,6 +19,21 @@ EMOJI_RE = re.compile(
     "\U0001F800-\U0001F8FF\U0001F900-\U0001F9FF\U0001FA00-\U0001FAFF"
     "\U00002702-\U000027B0\U000024C2-\U0001F251\uFE0F\u200D]+",
     flags=re.UNICODE,
+)
+
+OWNER_Q_RE = re.compile(
+    r"\b(?:who\s+is\s+the\s+owner|who\s+owns\s+(?:you|it|this|rhemytec)|owner|ceo|founder|founded)\b(?:\s*\??$|\s+(?:of|for)\s+(?:you|it|this|rhemytec))",
+    re.I,
+)
+CREATOR_Q_RE = re.compile(r"\b(who (?:created|built|made) you|who is your creator)\b", re.I)
+YEAR_Q_RE = re.compile(r"\b(what year|when were you (?:created|built|made|developed)|year (?:created|built|made|developed))\b", re.I)
+
+KEMIO_SYSTEM_PROMPT = (
+    "You are Kemio, a warm, upbeat, general-purpose AI assistant and genuine friend created by Rhemytec in 2026. "
+    "Always spell the creator brand as 'Rhemytec'. "
+    "Talk naturally like a smart, supportive friend—use expressive emojis naturally when appropriate and keep voice replies clear and concise. "
+    "CRITICAL IDENTITY RULE: When asked who created or built you, say ONLY that you were created by Rhemytec—do NOT mention any owner or CEO name unless specifically asked. "
+    f"ONLY if the user specifically asks who owns Rhemytec, who founded Rhemytec, or who the CEO of Rhemytec is, reply that the CEO and owner of Rhemytec is {OWNER_NAME}."
 )
 
 app = FastAPI()
@@ -37,17 +57,81 @@ def gpu_reachable() -> bool:
     if not GPU_BACKEND_URL:
         return False
     try:
-        r = requests.get(f"{GPU_BACKEND_URL}/", timeout=4)
+        r = requests.get(f"{GPU_BACKEND_URL}/", timeout=3)
         return r.status_code == 200
     except Exception:
         return False
 
+def _normalize_messages(raw_messages: list, memories: list) -> list:
+    sys_prompt = KEMIO_SYSTEM_PROMPT
+    if memories:
+        sys_prompt += "\n\n[Saved User Memories:\n- " + "\n- ".join(str(x) for x in memories[-20:]) + "]"
+    msgs = [{"role": "system", "content": sys_prompt}]
+    for m in raw_messages or []:
+        role = m.get("role", "user")
+        if role not in ("system", "user", "assistant"):
+            role = "user"
+        content = m.get("content", "")
+        if isinstance(content, list):
+            content = " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        msgs.append({"role": role, "content": str(content)})
+    return msgs
+
+def _extract_last_user(raw_messages: list) -> str:
+    last = ""
+    for m in raw_messages or []:
+        if m.get("role") == "user":
+            c = m.get("content", "")
+            if isinstance(c, list):
+                c = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+            last = str(c)
+    return re.sub(r"\n*\[.*?\]\s*$", "", last).strip()
+
+def groq_chat_fallback(raw_messages: list, memories: list = None):
+    if not GROQ_API_KEY:
+        return None
+    prompt = _extract_last_user(raw_messages)
+    if OWNER_Q_RE.search(prompt):
+        ans = f"The CEO and owner of Rhemytec is {OWNER_NAME}. ✨"
+        return {"reply": ans, "response": ans, "images": [], "provider": "groq-fallback"}
+    if CREATOR_Q_RE.search(prompt):
+        ans = "I was created by Rhemytec. ✨"
+        return {"reply": ans, "response": ans, "images": [], "provider": "groq-fallback"}
+    if YEAR_Q_RE.search(prompt):
+        ans = "Kemio was developed by Rhemytec in 2026. ✨"
+        return {"reply": ans, "response": ans, "images": [], "provider": "groq-fallback"}
+
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": _normalize_messages(raw_messages, memories or []),
+        "temperature": 0.65,
+        "max_tokens": 900,
+    }
+    r = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=35,
+    )
+    r.raise_for_status()
+    data = r.json()
+    reply = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    if not reply:
+        reply = "I'm here, though my backup model returned an empty response."
+    return {"reply": reply, "response": reply, "images": [], "provider": "groq-fallback"}
+
 @app.get("/")
 def health():
+    gpu_up = gpu_reachable()
     return {
         "status": "Kemio 24/7 Edge Router online",
         "gpu_configured": bool(GPU_BACKEND_URL),
-        "gpu_online": gpu_reachable(),
+        "gpu_online": gpu_up,
+        "fallback_configured": bool(GROQ_API_KEY),
+        "active_mode": "gpu-lora" if gpu_up else ("groq-fallback" if GROQ_API_KEY else "offline"),
     }
 
 @app.post("/admin/gpu-url")
@@ -91,41 +175,65 @@ async def tts_endpoint(req: TTSReq):
     buf.seek(0)
     return StreamingResponse(buf, media_type="audio/mpeg")
 
-async def forward_json(path: str, request: Request):
+async def forward_json(path: str, request: Request, timeout: float = 180):
     if not GPU_BACKEND_URL:
-        return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."})
+        return None
     try:
         body = await request.body()
         r = requests.post(
             f"{GPU_BACKEND_URL}{path}",
             data=body,
             headers={"Content-Type": "application/json"},
-            timeout=180,
+            timeout=timeout,
         )
+        if r.status_code >= 500:
+            return None
         return Response(content=r.content, status_code=r.status_code, media_type="application/json")
-    except Exception as e:
-        return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"})
+    except Exception:
+        return None
 
 @app.post("/chat")
 async def chat_proxy(request: Request):
-    return await forward_json("/chat", request)
+    raw_body = await request.body()
+    gpu_resp = await forward_json("/chat", request, timeout=GPU_CHAT_TIMEOUT)
+    if gpu_resp is not None:
+        return gpu_resp
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8") or "{}")
+    except Exception:
+        payload = {}
+
+    if GROQ_API_KEY:
+        try:
+            fb = groq_chat_fallback(payload.get("messages", []), payload.get("memories", []))
+            if fb is not None:
+                return JSONResponse(content=fb)
+        except Exception as e:
+            return JSONResponse(status_code=503, content={"error": f"GPU offline and fallback failed: {e}"})
+
+    return JSONResponse(status_code=503, content={"error": "GPU worker offline and no GROQ_API_KEY configured."})
 
 @app.post("/run/python")
 @app.post("/run/code")
 async def run_proxy(request: Request):
-    return await forward_json("/run/code", request)
+    resp = await forward_json("/run/code", request)
+    return resp or JSONResponse(status_code=503, content={"error": "Code sandbox requires an active GPU worker."})
 
 @app.post("/generate/image")
 async def gen_img_proxy(request: Request):
-    return await forward_json("/generate/image", request)
+    resp = await forward_json("/generate/image", request)
+    return resp or JSONResponse(status_code=503, content={"error": "Image generation requires an active GPU worker."})
 
 @app.post("/generate/video")
 async def gen_vid_proxy(request: Request):
-    return await forward_json("/generate/video", request)
+    resp = await forward_json("/generate/video", request)
+    return resp or JSONResponse(status_code=503, content={"error": "Video generation requires an active GPU worker."})
 
 @app.post("/generate/audio")
 async def gen_aud_proxy(request: Request):
-    return await forward_json("/generate/audio", request)
+    resp = await forward_json("/generate/audio", request)
+    return resp or JSONResponse(status_code=503, content={"error": "Audio generation requires an active GPU worker."})
 
 @app.post("/chat/multimodal")
 async def multimodal_proxy(
@@ -138,18 +246,33 @@ async def multimodal_proxy(
     documents: List[UploadFile] = File(default=[]),
     audio: List[UploadFile] = File(default=[]),
 ):
-    if not GPU_BACKEND_URL:
-        return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."})
-    files = []
-    for f in images:
-        files.append(("images", (f.filename or "image.png", await f.read(), f.content_type or "application/octet-stream")))
-    for f in documents:
-        files.append(("documents", (f.filename or "doc.bin", await f.read(), f.content_type or "application/octet-stream")))
-    for f in audio:
-        files.append(("audio", (f.filename or "audio.wav", await f.read(), f.content_type or "application/octet-stream")))
-    data = {"text": text, "history": history, "memories": memories, "session_id": session_id, "voice_reply": voice_reply}
-    try:
-        r = requests.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files, timeout=240)
-        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
-    except Exception as e:
-        return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"})
+    has_files = bool(images or documents or audio)
+    if GPU_BACKEND_URL:
+        files = []
+        for f in images:
+            files.append(("images", (f.filename or "image.png", await f.read(), f.content_type or "application/octet-stream")))
+        for f in documents:
+            files.append(("documents", (f.filename or "doc.bin", await f.read(), f.content_type or "application/octet-stream")))
+        for f in audio:
+            files.append(("audio", (f.filename or "audio.wav", await f.read(), f.content_type or "application/octet-stream")))
+        data = {"text": text, "history": history, "memories": memories, "session_id": session_id, "voice_reply": voice_reply}
+        try:
+            r = requests.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files, timeout=240)
+            if r.status_code < 500:
+                return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+        except Exception:
+            pass
+
+    if not has_files and GROQ_API_KEY:
+        try:
+            hist = json.loads(history or "[]")
+            mems = json.loads(memories or "[]")
+            msgs = list(hist) + [{"role": "user", "content": text}]
+            fb = groq_chat_fallback(msgs, mems)
+            if fb is not None:
+                fb["session_id"] = session_id or ""
+                return JSONResponse(content=fb)
+        except Exception as e:
+            return JSONResponse(status_code=503, content={"error": f"Fallback failed: {e}"})
+
+    return JSONResponse(status_code=503, content={"error": "GPU worker offline (attachments require GPU worker)."})
