@@ -93,8 +93,6 @@ def health():
         "status": "Kemio 24/7 Edge Router online",
         "gpu_configured": bool(GPU_BACKEND_URL),
         "gpu_online": gpu_up,
-        "fallback_configured": False,
-        "groq_keys_count": 0,
         "active_mode": "gpu-lora" if gpu_up else "gpu-offline",
     }
 
