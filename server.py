@@ -46,6 +46,11 @@ app.add_middleware(
 async def preflight_handler(full_path: str):
     return Response(status_code=204, headers=CORS_HEADERS)
 
+@app.get("/favicon.ico", include_in_schema=False)
+@app.options("/favicon.ico", include_in_schema=False)
+def favicon():
+    return Response(status_code=204, headers=CORS_HEADERS)
+
 class TTSReq(BaseModel):
     text: str
     voice: Optional[str] = "en-US-AriaNeural"
