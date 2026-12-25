@@ -7,7 +7,7 @@ from typing import Optional, List
 
 GPU_BACKEND_URL = os.getenv("GPU_BACKEND_URL", "").rstrip("/")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
-GPU_CHAT_TIMEOUT = float(os.getenv("GPU_CHAT_TIMEOUT", "12"))
+GPU_CHAT_TIMEOUT = float(os.getenv("GPU_CHAT_TIMEOUT", "180"))
 
 OWNER_NAME = "EJOWHONYO OSOLOBRUGWERUKEME RHEMA"
 
@@ -144,7 +144,11 @@ async def tts_endpoint(req: TTSReq):
 
 async def forward_json(path: str, request: Request, timeout: float = 180):
     if not GPU_BACKEND_URL:
-        return None
+        return JSONResponse(
+            status_code=503,
+            content={"error": "GPU worker offline. Start your GPU worker and update /admin/gpu-url."},
+            headers=CORS_HEADERS,
+        )
     try:
         body = await request.body()
         r = requests.post(
@@ -153,21 +157,25 @@ async def forward_json(path: str, request: Request, timeout: float = 180):
             headers={"Content-Type": "application/json"},
             timeout=timeout,
         )
-        if r.status_code >= 500:
-            return None
         hdrs = dict(CORS_HEADERS)
         hdrs["Content-Type"] = "application/json"
         return Response(content=r.content, status_code=r.status_code, headers=hdrs)
-    except Exception:
-        return None
+    except requests.Timeout:
+        return JSONResponse(
+            status_code=504,
+            content={"error": "GPU worker timed out generating a response."},
+            headers=CORS_HEADERS,
+        )
+    except Exception as e:
+        return JSONResponse(
+            status_code=502,
+            content={"error": f"GPU upstream error: {e}"},
+            headers=CORS_HEADERS,
+        )
 
 @app.post("/chat")
 async def chat_proxy(request: Request):
     raw_body = await request.body()
-    gpu_resp = await forward_json("/chat", request, timeout=GPU_CHAT_TIMEOUT)
-    if gpu_resp is not None:
-        return gpu_resp
-
     try:
         payload = json.loads(raw_body.decode("utf-8") or "{}")
     except Exception:
@@ -177,48 +185,74 @@ async def chat_proxy(request: Request):
     if guarded is not None:
         return JSONResponse(content=guarded, headers=CORS_HEADERS)
 
-    return JSONResponse(
-        status_code=503,
-        content={"error": "GPU worker offline. Start your GPU worker and update /admin/gpu-url."},
-        headers=CORS_HEADERS,
-    )
+    return await forward_json("/chat", request, timeout=GPU_CHAT_TIMEOUT)
+
+@app.post("/chat/stream")
+async def chat_stream_proxy(request: Request):
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body.decode("utf-8") or "{}")
+    except Exception:
+        payload = {}
+
+    guarded = identity_guard_reply(payload.get("messages", []))
+    if guarded is not None:
+        async def guard_stream():
+            yield f"data: {json.dumps({'type': 'token', 'token': guarded['reply']})}\n\n".encode("utf-8")
+            yield f"data: {json.dumps({'type': 'done', 'reply': guarded['reply'], 'tools_used': [], 'artifacts': [], 'sources': []})}\n\n".encode("utf-8")
+        hdrs = dict(CORS_HEADERS)
+        hdrs["Cache-Control"] = "no-cache"
+        hdrs["X-Accel-Buffering"] = "no"
+        return StreamingResponse(guard_stream(), media_type="text/event-stream", headers=hdrs)
+
+    if not GPU_BACKEND_URL:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "GPU worker offline. Start your GPU worker and update /admin/gpu-url."},
+            headers=CORS_HEADERS,
+        )
+
+    def stream_upstream():
+        try:
+            with requests.post(
+                f"{GPU_BACKEND_URL}/chat/stream",
+                data=raw_body,
+                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+                stream=True,
+                timeout=(10, 300),
+            ) as r:
+                if r.status_code >= 500:
+                    yield f"data: {json.dumps({'error': f'GPU upstream HTTP {r.status_code}'})}\n\n".encode("utf-8")
+                    yield b"data: [DONE]\n\n"
+                    return
+                for chunk in r.iter_content(chunk_size=None):
+                    if chunk:
+                        yield chunk
+        except Exception as e:
+            yield f"data: {json.dumps({'error': str(e)})}\n\n".encode("utf-8")
+            yield b"data: [DONE]\n\n"
+
+    hdrs = dict(CORS_HEADERS)
+    hdrs["Cache-Control"] = "no-cache"
+    hdrs["X-Accel-Buffering"] = "no"
+    return StreamingResponse(stream_upstream(), media_type="text/event-stream", headers=hdrs)
 
 @app.post("/run/python")
 @app.post("/run/code")
 async def run_proxy(request: Request):
-    resp = await forward_json("/run/code", request)
-    return resp or JSONResponse(
-        status_code=503,
-        content={"error": "Code sandbox requires an active GPU worker."},
-        headers=CORS_HEADERS,
-    )
+    return await forward_json("/run/code", request)
 
 @app.post("/generate/image")
 async def gen_img_proxy(request: Request):
-    resp = await forward_json("/generate/image", request)
-    return resp or JSONResponse(
-        status_code=503,
-        content={"error": "Image generation requires an active GPU worker."},
-        headers=CORS_HEADERS,
-    )
+    return await forward_json("/generate/image", request)
 
 @app.post("/generate/video")
 async def gen_vid_proxy(request: Request):
-    resp = await forward_json("/generate/video", request)
-    return resp or JSONResponse(
-        status_code=503,
-        content={"error": "Video generation requires an active GPU worker."},
-        headers=CORS_HEADERS,
-    )
+    return await forward_json("/generate/video", request)
 
 @app.post("/generate/audio")
 async def gen_aud_proxy(request: Request):
-    resp = await forward_json("/generate/audio", request)
-    return resp or JSONResponse(
-        status_code=503,
-        content={"error": "Audio generation requires an active GPU worker."},
-        headers=CORS_HEADERS,
-    )
+    return await forward_json("/generate/audio", request)
 
 @app.post("/chat/multimodal")
 async def multimodal_proxy(
@@ -242,12 +276,21 @@ async def multimodal_proxy(
         data = {"text": text, "history": history, "memories": memories, "session_id": session_id, "voice_reply": voice_reply}
         try:
             r = requests.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files, timeout=240)
-            if r.status_code < 500:
-                hdrs = dict(CORS_HEADERS)
-                hdrs["Content-Type"] = "application/json"
-                return Response(content=r.content, status_code=r.status_code, headers=hdrs)
-        except Exception:
-            pass
+            hdrs = dict(CORS_HEADERS)
+            hdrs["Content-Type"] = "application/json"
+            return Response(content=r.content, status_code=r.status_code, headers=hdrs)
+        except requests.Timeout:
+            return JSONResponse(
+                status_code=504,
+                content={"error": "GPU worker timed out on multimodal request."},
+                headers=CORS_HEADERS,
+            )
+        except Exception as e:
+            return JSONResponse(
+                status_code=502,
+                content={"error": f"GPU upstream error: {e}"},
+                headers=CORS_HEADERS,
+            )
 
     try:
         hist = json.loads(history or "[]")
