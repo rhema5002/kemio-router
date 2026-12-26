@@ -139,6 +139,32 @@ async def tts_endpoint(req: TTSReq):
     rate_pct = int(((req.speed or 1.0) - 1.0) * 100)
     voice = req.voice or "en-US-AriaNeural"
 
+    # 1. Try local GPU worker first when registered
+    if GPU_BACKEND_URL:
+        try:
+            r = requests.post(
+                f"{GPU_BACKEND_URL}/tts",
+                json={"text": spoken, "voice": voice, "speed": req.speed or 1.0},
+                timeout=8,
+            )
+            if r.status_code == 200:
+                ctype = (r.headers.get("content-type") or "").lower()
+                if ctype.startswith("audio/") and r.content:
+                    return Response(content=r.content, media_type=ctype.split(";")[0], headers=CORS_HEADERS)
+                data = r.json()
+                file_url = data.get("url", "")
+                if file_url.startswith("/"):
+                    audio_resp = requests.get(f"{GPU_BACKEND_URL}{file_url}", timeout=8)
+                    if audio_resp.status_code == 200 and audio_resp.content:
+                        return Response(
+                            content=audio_resp.content,
+                            media_type=data.get("mime", "audio/mpeg"),
+                            headers=CORS_HEADERS,
+                        )
+        except Exception as e:
+            logger.warning("GPU /tts skipped/failed, falling back to edge_tts: %s", e)
+
+    # 2. Fallback to edge_tts on router
     try:
         buf = io.BytesIO()
         comm = edge_tts.Communicate(spoken, voice, rate=f"{rate_pct:+d}%")
@@ -152,30 +178,9 @@ async def tts_endpoint(req: TTSReq):
     except Exception as e:
         logger.exception("edge_tts failed: %s", e)
 
-    if GPU_BACKEND_URL:
-        try:
-            r = requests.post(
-                f"{GPU_BACKEND_URL}/tts",
-                json={"text": spoken, "voice": voice, "speed": req.speed or 1.0},
-                timeout=20,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                file_url = data.get("url", "")
-                if file_url.startswith("/"):
-                    audio_resp = requests.get(f"{GPU_BACKEND_URL}{file_url}", timeout=20)
-                    if audio_resp.status_code == 200:
-                        return Response(
-                            content=audio_resp.content,
-                            media_type=data.get("mime", "audio/mpeg"),
-                            headers=CORS_HEADERS,
-                        )
-        except Exception as e:
-            logger.exception("GPU /tts fallback failed: %s", e)
-
     return JSONResponse(
         status_code=502,
-        content={"error": "TTS unavailable on both router and GPU worker"},
+        content={"error": "TTS unavailable on both GPU worker and router"},
         headers=CORS_HEADERS,
     )
 
