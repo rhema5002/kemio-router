@@ -95,6 +95,35 @@ def _clip_text(text: str, limit: int = MAX_CHARS_PER_FILE) -> str:
     return cleaned[:limit] + "\n...[truncated]..."
 
 
+def _normalize_image_payload(raw_body: bytes, route_label: str) -> bytes:
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except Exception:
+        return raw_body
+
+    if not isinstance(payload, dict):
+        return raw_body
+
+    raw_images = payload.get("images")
+    images = [x.strip() for x in raw_images if isinstance(x, str) and x.strip()] if isinstance(raw_images, list) else []
+    single = payload.get("image")
+    single_str = single.strip() if isinstance(single, str) and single.strip() else ""
+
+    if images and not single_str:
+        payload["image"] = images[0]
+        payload["images"] = images
+    elif single_str and not images:
+        payload["images"] = [single_str]
+        payload["image"] = single_str
+    elif images:
+        payload["images"] = images
+
+    img_count = len(payload.get("images") or [])
+    approx_chars = sum(len(x) for x in (payload.get("images") or []))
+    print(f"[{route_label}] keys={sorted(payload.keys())} images={img_count} approx_chars={approx_chars}")
+    return json.dumps(payload).encode("utf-8")
+
+
 def _extract_bytes(filename: str, data: bytes) -> str:
     ext = Path(filename).suffix.lower()
     if ext in TEXT_EXTS:
@@ -128,11 +157,14 @@ def _extract_bytes(filename: str, data: bytes) -> str:
             sheets = []
             for sheet_name in wb.sheetnames[:8]:
                 ws = wb[sheet_name]
-                rows = [
-                    ["" if v is None else str(v) for v in row]
-                    for row in ws.iter_rows(max_row=60, max_col=20, values_only=True)
-                ]
-                sheets.append(f"[Sheet: {sheet_name}]\n" + "\n".join(" | ".join(r) for r in rows))
+                cleaned_rows: List[str] = []
+                for row in ws.iter_rows(max_row=60, max_col=20, values_only=True):
+                    cells = ["" if v is None else str(v).strip() for v in row]
+                    while cells and cells[-1] == "":
+                        cells.pop()
+                    if any(cells):
+                        cleaned_rows.append(" | ".join(cells))
+                sheets.append(f"[Sheet: {sheet_name}]\n" + "\n".join(cleaned_rows))
             return _clip_text("\n\n".join(sheets))
         except Exception as exc:
             return f"[XLSX parse error: {exc}]"
@@ -217,11 +249,11 @@ async def tts_endpoint(req: TTSReq):
     return StreamingResponse(buf, media_type="audio/mpeg")
 
 
-async def forward_json(path: str, request: Request):
+async def forward_json(path: str, request: Request, body_override: Optional[bytes] = None):
     if not GPU_BACKEND_URL:
         return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."})
     try:
-        body = await request.body()
+        body = body_override if body_override is not None else await request.body()
         r = requests.post(
             f"{GPU_BACKEND_URL}{path}",
             data=body,
@@ -235,22 +267,15 @@ async def forward_json(path: str, request: Request):
 
 @app.post("/chat")
 async def chat_proxy(request: Request):
-    return await forward_json("/chat", request)
+    raw_body = await request.body()
+    normalized = _normalize_image_payload(raw_body, "/chat")
+    return await forward_json("/chat", request, body_override=normalized)
 
 
 @app.post("/chat/stream")
 async def chat_stream_proxy(request: Request):
     raw_body = await request.body()
-    try:
-        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-    except Exception:
-        payload = {}
-
-    if isinstance(payload, dict):
-        images = payload.get("images")
-        if isinstance(images, list) and images and not payload.get("image"):
-            payload["image"] = images[0]
-        raw_body = json.dumps(payload).encode("utf-8")
+    normalized_body = _normalize_image_payload(raw_body, "/chat/stream")
 
     headers = {
         "Cache-Control": "no-cache, no-transform",
@@ -270,7 +295,7 @@ async def chat_stream_proxy(request: Request):
                 async with client.stream(
                     "POST",
                     f"{GPU_BACKEND_URL}/chat/stream",
-                    content=raw_body,
+                    content=normalized_body,
                     headers={
                         "Content-Type": "application/json",
                         "Accept": "text/event-stream",
@@ -279,7 +304,7 @@ async def chat_stream_proxy(request: Request):
                     if upstream.status_code in (404, 405):
                         fallback_resp = await client.post(
                             f"{GPU_BACKEND_URL}/chat",
-                            content=raw_body,
+                            content=normalized_body,
                             headers={"Content-Type": "application/json"},
                         )
                         if fallback_resp.status_code != 200:
