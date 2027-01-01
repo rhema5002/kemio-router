@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import traceback
 from typing import Any, List, Optional
 import zipfile
 
@@ -38,6 +39,7 @@ MAX_ZIP_FILES = 25
 MAX_ZIP_UNCOMPRESSED_BYTES = 60 * 1024 * 1024
 MAX_CHARS_PER_FILE = 12_000
 MAX_TOTAL_CONTEXT_CHARS = 45_000
+MAX_FORWARD_IMAGES = 2
 
 TEXT_EXTS = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
@@ -95,6 +97,31 @@ def _clip_text(text: str, limit: int = MAX_CHARS_PER_FILE) -> str:
     return cleaned[:limit] + "\n...[truncated]..."
 
 
+def _strip_inline_data_images_from_messages(messages: Any) -> Any:
+    if not isinstance(messages, list):
+        return messages
+    cleaned = []
+    for m in messages:
+        if not isinstance(m, dict):
+            cleaned.append(m)
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            parts = [
+                p for p in content
+                if not (
+                    isinstance(p, dict)
+                    and p.get("type") == "image_url"
+                    and isinstance((p.get("image_url") or {}).get("url"), str)
+                    and (p.get("image_url") or {}).get("url", "").startswith("data:image/")
+                )
+            ]
+            cleaned.append({**m, "content": parts})
+        else:
+            cleaned.append(m)
+    return cleaned
+
+
 def _normalize_image_payload(raw_body: bytes, route_label: str) -> bytes:
     try:
         payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
@@ -110,13 +137,18 @@ def _normalize_image_payload(raw_body: bytes, route_label: str) -> bytes:
     single_str = single.strip() if isinstance(single, str) and single.strip() else ""
 
     if images and not single_str:
+        images = images[:MAX_FORWARD_IMAGES]
         payload["image"] = images[0]
         payload["images"] = images
     elif single_str and not images:
         payload["images"] = [single_str]
         payload["image"] = single_str
     elif images:
-        payload["images"] = images
+        payload["images"] = images[:MAX_FORWARD_IMAGES]
+        payload["image"] = payload["images"][0]
+
+    if payload.get("images") and "messages" in payload:
+        payload["messages"] = _strip_inline_data_images_from_messages(payload["messages"])
 
     img_count = len(payload.get("images") or [])
     approx_chars = sum(len(x) for x in (payload.get("images") or []))
@@ -252,17 +284,26 @@ async def tts_endpoint(req: TTSReq):
 async def forward_json(path: str, request: Request, body_override: Optional[bytes] = None):
     if not GPU_BACKEND_URL:
         return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."})
+    body = body_override if body_override is not None else await request.body()
+    timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
     try:
-        body = body_override if body_override is not None else await request.body()
-        r = requests.post(
-            f"{GPU_BACKEND_URL}{path}",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            timeout=180,
-        )
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.post(
+                f"{GPU_BACKEND_URL}{path}",
+                content=body,
+                headers={"Content-Type": "application/json"},
+            )
+        if r.status_code >= 400:
+            snippet = r.text[:400] if r.text else ""
+            print(f"[ROUTER-ERR] {path} upstream_status={r.status_code} snippet={snippet!r}")
         return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except httpx.TimeoutException as e:
+        print(f"[ROUTER-ERR] {path} timeout: {type(e).__name__}: {e}")
+        return JSONResponse(status_code=504, content={"error": f"GPU worker timeout: {type(e).__name__}"})
     except Exception as e:
-        return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"})
+        print(f"[ROUTER-ERR] {path} {type(e).__name__}: {e}")
+        traceback.print_exc()
+        return JSONResponse(status_code=502, content={"error": f"GPU worker error: {type(e).__name__}: {e}"})
 
 
 @app.post("/chat")
@@ -290,8 +331,9 @@ async def chat_stream_proxy(request: Request):
         return StreamingResponse(offline_gen(), media_type="text/event-stream", headers=headers)
 
     async def event_generator():
+        timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
         try:
-            async with httpx.AsyncClient(timeout=180.0) as client:
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream(
                     "POST",
                     f"{GPU_BACKEND_URL}/chat/stream",
@@ -308,6 +350,7 @@ async def chat_stream_proxy(request: Request):
                             headers={"Content-Type": "application/json"},
                         )
                         if fallback_resp.status_code != 200:
+                            print(f"[ROUTER-ERR] /chat/stream fallback status={fallback_resp.status_code}")
                             yield _sse_event(
                                 "error",
                                 {
@@ -342,6 +385,7 @@ async def chat_stream_proxy(request: Request):
 
                     if upstream.status_code != 200:
                         err_body = (await upstream.aread()).decode("utf-8", errors="replace")
+                        print(f"[ROUTER-ERR] /chat/stream status={upstream.status_code} body={err_body[:300]!r}")
                         yield _sse_event(
                             "error",
                             {
@@ -357,6 +401,7 @@ async def chat_stream_proxy(request: Request):
                         if chunk:
                             yield chunk.decode("utf-8", errors="replace")
         except Exception as exc:
+            print(f"[ROUTER-ERR] /chat/stream {type(exc).__name__}: {exc}")
             yield _sse_event("error", {"message": f"GPU worker offline: {exc}"})
 
     return StreamingResponse(event_generator(), media_type="text/event-stream", headers=headers)
@@ -575,7 +620,8 @@ async def multimodal_proxy(
         files.append(("audio", (f.filename or "audio.wav", await f.read(), f.content_type or "application/octet-stream")))
     data = {"text": text, "history": history, "memories": memories, "session_id": session_id, "voice_reply": voice_reply}
     try:
-        r = requests.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files, timeout=240)
+        async with httpx.AsyncClient(timeout=240.0) as client:
+            r = await client.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files)
         return Response(content=r.content, status_code=r.status_code, media_type="application/json")
     except Exception as e:
         return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"})
