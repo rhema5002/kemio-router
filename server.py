@@ -1,5 +1,6 @@
 import io
 import os
+from pathlib import Path
 import re
 from typing import List, Optional
 
@@ -15,6 +16,7 @@ GPU_BACKEND_URL = os.getenv("GPU_BACKEND_URL", "").rstrip("/")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://dmrfzusxyrywygmntvru.supabase.co").rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+WIDGET_JS_PATH = Path(__file__).resolve().parent / "static" / "widget.js"
 
 EMOJI_RE = re.compile(
     "[\U0001F1E0-\U0001F1FF\U0001F300-\U0001F5FF\U0001F600-\U0001F64F"
@@ -62,6 +64,20 @@ def gpu_reachable() -> bool:
         return r.status_code == 200
     except Exception:
         return False
+
+
+@app.get("/widget.js")
+def serve_widget_js():
+    if not WIDGET_JS_PATH.exists():
+        return JSONResponse(status_code=404, content={"error": "widget.js not found"})
+    return Response(
+        content=WIDGET_JS_PATH.read_text(encoding="utf-8"),
+        media_type="application/javascript; charset=utf-8",
+        headers={
+            "Cache-Control": "public, max-age=300",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
 
 
 @app.get("/")
