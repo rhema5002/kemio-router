@@ -213,49 +213,60 @@ async def widget_config(api_key: str = Query(...)):
 
 
 @app.post("/api/v1/widget/chat")
-async def widget_chat(req: WidgetChatReq, x_api_key: str = Header(..., alias="X-API-Key")):
-    tenant = await _lookup_client(x_api_key)
-    if isinstance(tenant, JSONResponse):
-        return tenant
-
-    if not GPU_BACKEND_URL:
-        return JSONResponse(status_code=503, content={"error": "GPU worker offline."})
-
-    system_prompt = (
-        f"You are the official AI assistant for {tenant['brand_name']}. "
-        f"Answer concisely and accurately using only the company info below when relevant.\n\n"
-        f"Company Info:\n{tenant.get('company_info') or 'None provided.'}"
-    )
-    recent_history = req.history[-6:]
-    history = [{"role": m.role, "content": m.content} for m in recent_history]
-    messages = [{"role": "system", "content": system_prompt}, *history, {"role": "user", "content": req.message}]
-
-    history_lines = "\n".join(f"{m.role.upper()}: {m.content}" for m in recent_history)
-    prompt_message = (
-        f"[Tenant: {tenant['brand_name']}]\n"
-        f"[Company Info]\n{tenant.get('company_info') or 'None provided.'}\n\n"
-        + (f"[Recent Chat]\n{history_lines}\n\n" if history_lines else "")
-        + f"[Customer Question]\n{req.message}"
-    )
-
+async def widget_chat(
+    req: WidgetChatReq,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
     try:
-        r = requests.post(
-            f"{GPU_BACKEND_URL}/chat",
-            json={
-                "message": prompt_message,
-                "messages": messages,
-                "max_tokens": 350,
-                "temperature": 0.4,
-            },
-            timeout=180,
+        tenant = await _lookup_client(x_api_key or "")
+        if isinstance(tenant, JSONResponse):
+            return tenant
+
+        if not GPU_BACKEND_URL:
+            return JSONResponse(status_code=503, content={"error": "GPU worker offline."})
+
+        system_prompt = (
+            f"You are the official AI assistant for {tenant['brand_name']}. "
+            f"Answer concisely and accurately using only the company info below when relevant.\n\n"
+            f"Company Info:\n{tenant.get('company_info') or 'None provided.'}"
         )
+        recent_history = req.history[-6:]
+        history = [{"role": m.role, "content": m.content} for m in recent_history]
+        messages = [{"role": "system", "content": system_prompt}, *history, {"role": "user", "content": req.message}]
+
+        history_lines = "\n".join(f"{m.role.upper()}: {m.content}" for m in recent_history)
+        prompt_message = (
+            f"[Tenant: {tenant['brand_name']}]\n"
+            f"[Company Info]\n{tenant.get('company_info') or 'None provided.'}\n\n"
+            + (f"[Recent Chat]\n{history_lines}\n\n" if history_lines else "")
+            + f"[Customer Question]\n{req.message}"
+        )
+
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            r = await client.post(
+                f"{GPU_BACKEND_URL}/chat",
+                json={
+                    "message": prompt_message,
+                    "messages": messages,
+                    "max_tokens": 350,
+                    "temperature": 0.4,
+                },
+            )
         if r.status_code != 200:
-            return JSONResponse(status_code=502, content={"error": "GPU worker error"})
+            return JSONResponse(
+                status_code=502,
+                content={"error": "GPU worker error", "status": r.status_code},
+            )
         data = r.json()
         reply = data.get("reply") or data.get("response") or data.get("message") or ""
         return {"reply": reply}
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"})
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"Widget chat failed: {type(e).__name__}: {e}"},
+        )
 
 
 @app.post("/run/python")
