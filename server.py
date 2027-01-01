@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import os
@@ -37,9 +38,15 @@ EMOJI_RE = re.compile(
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_ZIP_FILES = 25
 MAX_ZIP_UNCOMPRESSED_BYTES = 60 * 1024 * 1024
-MAX_CHARS_PER_FILE = 12_000
-MAX_TOTAL_CONTEXT_CHARS = 45_000
+MAX_CHARS_PER_FILE = 6_000
+MAX_TOTAL_CONTEXT_CHARS = 12_000
 MAX_FORWARD_IMAGES = 2
+
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "*",
+    "Access-Control-Allow-Headers": "*",
+}
 
 TEXT_EXTS = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
@@ -54,6 +61,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    traceback.print_exc()
+    return JSONResponse(
+        status_code=500,
+        content={"error": f"Router internal error: {type(exc).__name__}: {exc}"},
+        headers=CORS_HEADERS,
+    )
 
 
 class TTSReq(BaseModel):
@@ -217,13 +234,14 @@ def serve_widget_js():
                 "error": "widget.js not found",
                 "checked": [str(p) for p in WIDGET_JS_CANDIDATES],
             },
+            headers=CORS_HEADERS,
         )
     return Response(
         content=widget_path.read_text(encoding="utf-8"),
         media_type="application/javascript; charset=utf-8",
         headers={
             "Cache-Control": "public, max-age=300",
-            "Access-Control-Allow-Origin": "*",
+            **CORS_HEADERS,
         },
     )
 
@@ -241,10 +259,10 @@ def health():
 def set_gpu_url(req: TunnelUpdateReq, request: Request):
     global GPU_BACKEND_URL
     if ADMIN_TOKEN and request.headers.get("x-admin-token") != ADMIN_TOKEN:
-        return JSONResponse(status_code=401, content={"error": "Unauthorized"})
+        return JSONResponse(status_code=401, content={"error": "Unauthorized"}, headers=CORS_HEADERS)
     url = (req.url or "").strip().rstrip("/")
     if not re.match(r"^https://[a-z0-9.-]+\.trycloudflare\.com$|^https://", url):
-        return JSONResponse(status_code=400, content={"error": "Invalid URL"})
+        return JSONResponse(status_code=400, content={"error": "Invalid URL"}, headers=CORS_HEADERS)
     GPU_BACKEND_URL = url
     return {"ok": True, "gpu_backend_url": GPU_BACKEND_URL}
 
@@ -252,7 +270,7 @@ def set_gpu_url(req: TunnelUpdateReq, request: Request):
 @app.get("/proxy/image")
 async def proxy_image(url: str):
     if not re.match(r"^https?://", url or ""):
-        return JSONResponse(status_code=400, content={"error": "Invalid URL"})
+        return JSONResponse(status_code=400, content={"error": "Invalid URL"}, headers=CORS_HEADERS)
     try:
         r = requests.get(
             url,
@@ -262,10 +280,10 @@ async def proxy_image(url: str):
         )
         ctype = (r.headers.get("content-type") or "").lower()
         if r.status_code != 200 or not ctype.startswith("image/"):
-            return JSONResponse(status_code=502, content={"error": "Blocked or non-image response"})
-        return StreamingResponse(io.BytesIO(r.content), media_type=ctype.split(";")[0])
+            return JSONResponse(status_code=502, content={"error": "Blocked or non-image response"}, headers=CORS_HEADERS)
+        return StreamingResponse(io.BytesIO(r.content), media_type=ctype.split(";")[0], headers=CORS_HEADERS)
     except Exception:
-        return JSONResponse(status_code=502, content={"error": "Proxy fetch failed"})
+        return JSONResponse(status_code=502, content={"error": "Proxy fetch failed"}, headers=CORS_HEADERS)
 
 
 @app.post("/tts")
@@ -278,12 +296,12 @@ async def tts_endpoint(req: TTSReq):
         if chunk["type"] == "audio":
             buf.write(chunk["data"])
     buf.seek(0)
-    return StreamingResponse(buf, media_type="audio/mpeg")
+    return StreamingResponse(buf, media_type="audio/mpeg", headers=CORS_HEADERS)
 
 
 async def forward_json(path: str, request: Request, body_override: Optional[bytes] = None):
     if not GPU_BACKEND_URL:
-        return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."})
+        return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."}, headers=CORS_HEADERS)
     body = body_override if body_override is not None else await request.body()
     timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
     try:
@@ -296,14 +314,14 @@ async def forward_json(path: str, request: Request, body_override: Optional[byte
         if r.status_code >= 400:
             snippet = r.text[:400] if r.text else ""
             print(f"[ROUTER-ERR] {path} upstream_status={r.status_code} snippet={snippet!r}")
-        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers=CORS_HEADERS)
     except httpx.TimeoutException as e:
         print(f"[ROUTER-ERR] {path} timeout: {type(e).__name__}: {e}")
-        return JSONResponse(status_code=504, content={"error": f"GPU worker timeout: {type(e).__name__}"})
+        return JSONResponse(status_code=504, content={"error": f"GPU worker timeout: {type(e).__name__}"}, headers=CORS_HEADERS)
     except Exception as e:
         print(f"[ROUTER-ERR] {path} {type(e).__name__}: {e}")
         traceback.print_exc()
-        return JSONResponse(status_code=502, content={"error": f"GPU worker error: {type(e).__name__}: {e}"})
+        return JSONResponse(status_code=502, content={"error": f"GPU worker error: {type(e).__name__}: {e}"}, headers=CORS_HEADERS)
 
 
 @app.post("/chat")
@@ -322,6 +340,7 @@ async def chat_stream_proxy(request: Request):
         "Cache-Control": "no-cache, no-transform",
         "Connection": "keep-alive",
         "X-Accel-Buffering": "no",
+        **CORS_HEADERS,
     }
 
     if not GPU_BACKEND_URL:
@@ -331,78 +350,107 @@ async def chat_stream_proxy(request: Request):
         return StreamingResponse(offline_gen(), media_type="text/event-stream", headers=headers)
 
     async def event_generator():
-        timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
-        try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                async with client.stream(
-                    "POST",
-                    f"{GPU_BACKEND_URL}/chat/stream",
-                    content=normalized_body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "text/event-stream",
-                    },
-                ) as upstream:
-                    if upstream.status_code in (404, 405):
-                        fallback_resp = await client.post(
-                            f"{GPU_BACKEND_URL}/chat",
-                            content=normalized_body,
-                            headers={"Content-Type": "application/json"},
-                        )
-                        if fallback_resp.status_code != 200:
-                            print(f"[ROUTER-ERR] /chat/stream fallback status={fallback_resp.status_code}")
-                            yield _sse_event(
-                                "error",
-                                {
-                                    "message": f"GPU worker error ({fallback_resp.status_code})",
-                                    "status": fallback_resp.status_code,
-                                },
+        # Immediately flush headers and an SSE comment so Render/Cloudflare never drops with a headerless 502
+        yield ": connected\n\n"
+        queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+        async def _pump_upstream():
+            timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{GPU_BACKEND_URL}/chat/stream",
+                        content=normalized_body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "text/event-stream",
+                        },
+                    ) as upstream:
+                        if upstream.status_code in (404, 405):
+                            fallback_resp = await client.post(
+                                f"{GPU_BACKEND_URL}/chat",
+                                content=normalized_body,
+                                headers={"Content-Type": "application/json"},
+                            )
+                            if fallback_resp.status_code != 200:
+                                print(f"[ROUTER-ERR] /chat/stream fallback status={fallback_resp.status_code}")
+                                await queue.put(
+                                    _sse_event(
+                                        "error",
+                                        {
+                                            "message": f"GPU worker error ({fallback_resp.status_code})",
+                                            "status": fallback_resp.status_code,
+                                        },
+                                    )
+                                )
+                                return
+
+                            data = fallback_resp.json() if fallback_resp.content else {}
+                            reply_text = (
+                                data.get("reply")
+                                or data.get("response")
+                                or data.get("message")
+                                or ""
+                            )
+                            if reply_text:
+                                await queue.put(_sse_event("delta", {"text": reply_text}))
+                            await queue.put(
+                                _sse_event(
+                                    "done",
+                                    {
+                                        "reply": reply_text,
+                                        "thinking": data.get("thinking"),
+                                        "model": data.get("model"),
+                                        "tier": data.get("tier"),
+                                        "tools_used": data.get("tools_used"),
+                                        "artifacts": data.get("artifacts"),
+                                        "sources": data.get("sources"),
+                                    },
+                                )
                             )
                             return
 
-                        data = fallback_resp.json() if fallback_resp.content else {}
-                        reply_text = (
-                            data.get("reply")
-                            or data.get("response")
-                            or data.get("message")
-                            or ""
-                        )
-                        if reply_text:
-                            yield _sse_event("delta", {"text": reply_text})
-                        yield _sse_event(
-                            "done",
-                            {
-                                "reply": reply_text,
-                                "thinking": data.get("thinking"),
-                                "model": data.get("model"),
-                                "tier": data.get("tier"),
-                                "tools_used": data.get("tools_used"),
-                                "artifacts": data.get("artifacts"),
-                                "sources": data.get("sources"),
-                            },
-                        )
-                        return
+                        if upstream.status_code != 200:
+                            err_body = (await upstream.aread()).decode("utf-8", errors="replace")
+                            print(f"[ROUTER-ERR] /chat/stream status={upstream.status_code} body={err_body[:300]!r}")
+                            await queue.put(
+                                _sse_event(
+                                    "error",
+                                    {
+                                        "message": err_body or f"Stream error ({upstream.status_code})",
+                                        "status": upstream.status_code,
+                                    },
+                                )
+                            )
+                            return
 
-                    if upstream.status_code != 200:
-                        err_body = (await upstream.aread()).decode("utf-8", errors="replace")
-                        print(f"[ROUTER-ERR] /chat/stream status={upstream.status_code} body={err_body[:300]!r}")
-                        yield _sse_event(
-                            "error",
-                            {
-                                "message": err_body or f"Stream error ({upstream.status_code})",
-                                "status": upstream.status_code,
-                            },
-                        )
-                        return
+                        async for chunk in upstream.aiter_bytes():
+                            if chunk:
+                                await queue.put(chunk.decode("utf-8", errors="replace"))
+            except Exception as exc:
+                print(f"[ROUTER-ERR] /chat/stream {type(exc).__name__}: {exc}")
+                await queue.put(_sse_event("error", {"message": f"GPU worker offline: {exc}"}))
+            finally:
+                await queue.put(None)
 
-                    async for chunk in upstream.aiter_bytes():
-                        if await request.is_disconnected():
-                            break
-                        if chunk:
-                            yield chunk.decode("utf-8", errors="replace")
-        except Exception as exc:
-            print(f"[ROUTER-ERR] /chat/stream {type(exc).__name__}: {exc}")
-            yield _sse_event("error", {"message": f"GPU worker offline: {exc}"})
+        pump_task = asyncio.create_task(_pump_upstream())
+        try:
+            while True:
+                if await request.is_disconnected():
+                    pump_task.cancel()
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=10.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    break
+                yield item
+        finally:
+            if not pump_task.done():
+                pump_task.cancel()
 
     return StreamingResponse(event_generator(), media_type="text/event-stream", headers=headers)
 
@@ -458,7 +506,7 @@ async def ingest_files(files: List[UploadFile] = File(...)):
                             }
                         )
                         chunks.append(
-                            f"=== ARCHIVE: {name} ===\n" + _clip_text("\n\n".join(inner_chunks), 30_000)
+                            f"=== ARCHIVE: {name} ===\n" + _clip_text("\n\n".join(inner_chunks), MAX_TOTAL_CONTEXT_CHARS)
                         )
                 except Exception as exc:
                     warnings.append(f"{name}: invalid or unreadable zip ({exc})")
@@ -466,14 +514,17 @@ async def ingest_files(files: List[UploadFile] = File(...)):
                 manifest.append({"file": name, "bytes": len(raw)})
                 chunks.append(f"=== FILE: {name} ===\n{_extract_bytes(name, raw)}")
 
-    return {
-        "manifest": manifest,
-        "warnings": warnings,
-        "context_text": _clip_text("\n\n".join(chunks), MAX_TOTAL_CONTEXT_CHARS),
-    }
+    return JSONResponse(
+        content={
+            "manifest": manifest,
+            "warnings": warnings,
+            "context_text": _clip_text("\n\n".join(chunks), MAX_TOTAL_CONTEXT_CHARS),
+        },
+        headers=CORS_HEADERS,
+    )
 
 
-async def _lookup_client(api_key: str) -> dict:
+async def _lookup_client(api_key: str) -> dict | JSONResponse:
     if not api_key:
         raise HTTPException(status_code=401, detail="Missing API key")
     if not SUPABASE_SERVICE_ROLE_KEY:
@@ -495,15 +546,15 @@ async def _lookup_client(api_key: str) -> dict:
         resp = await client.get(url, headers=headers, params=params)
 
     if resp.status_code != 200:
-        return JSONResponse(status_code=502, content={"error": "Failed to verify client key"})
+        return JSONResponse(status_code=502, content={"error": "Failed to verify client key"}, headers=CORS_HEADERS)
 
     rows = resp.json()
     if not rows:
-        return JSONResponse(status_code=401, content={"error": "Invalid API key"})
+        return JSONResponse(status_code=401, content={"error": "Invalid API key"}, headers=CORS_HEADERS)
 
     tenant = rows[0]
     if not tenant.get("is_active", False):
-        return JSONResponse(status_code=403, content={"error": "Client widget is inactive"})
+        return JSONResponse(status_code=403, content={"error": "Client widget is inactive"}, headers=CORS_HEADERS)
 
     return tenant
 
@@ -513,11 +564,14 @@ async def widget_config(api_key: str = Query(...)):
     tenant = await _lookup_client(api_key)
     if isinstance(tenant, JSONResponse):
         return tenant
-    return {
-        "brand_name": tenant["brand_name"],
-        "brand_color": tenant.get("brand_color") or "#111827",
-        "welcome_message": tenant.get("welcome_message") or f"Hi! How can {tenant['brand_name']} help you?",
-    }
+    return JSONResponse(
+        content={
+            "brand_name": tenant["brand_name"],
+            "brand_color": tenant.get("brand_color") or "#111827",
+            "welcome_message": tenant.get("welcome_message") or f"Hi! How can {tenant['brand_name']} help you?",
+        },
+        headers=CORS_HEADERS,
+    )
 
 
 @app.post("/api/v1/widget/chat")
@@ -531,7 +585,7 @@ async def widget_chat(
             return tenant
 
         if not GPU_BACKEND_URL:
-            return JSONResponse(status_code=503, content={"error": "GPU worker offline."})
+            return JSONResponse(status_code=503, content={"error": "GPU worker offline."}, headers=CORS_HEADERS)
 
         system_prompt = (
             f"You are the official AI assistant for {tenant['brand_name']}. "
@@ -564,16 +618,18 @@ async def widget_chat(
             return JSONResponse(
                 status_code=502,
                 content={"error": "GPU worker error", "status": r.status_code},
+                headers=CORS_HEADERS,
             )
         data = r.json()
         reply = data.get("reply") or data.get("response") or data.get("message") or ""
-        return {"reply": reply}
+        return JSONResponse(content={"reply": reply}, headers=CORS_HEADERS)
     except HTTPException:
         raise
     except Exception as e:
         return JSONResponse(
             status_code=500,
             content={"error": f"Widget chat failed: {type(e).__name__}: {e}"},
+            headers=CORS_HEADERS,
         )
 
 
@@ -610,7 +666,7 @@ async def multimodal_proxy(
     audio: List[UploadFile] = File(default=[]),
 ):
     if not GPU_BACKEND_URL:
-        return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."})
+        return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."}, headers=CORS_HEADERS)
     files = []
     for f in images:
         files.append(("images", (f.filename or "image.png", await f.read(), f.content_type or "application/octet-stream")))
@@ -622,6 +678,6 @@ async def multimodal_proxy(
     try:
         async with httpx.AsyncClient(timeout=240.0) as client:
             r = await client.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files)
-        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers=CORS_HEADERS)
     except Exception as e:
-        return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"})
+        return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"}, headers=CORS_HEADERS)
