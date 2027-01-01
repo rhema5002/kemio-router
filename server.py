@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import json
 import os
@@ -35,11 +36,18 @@ EMOJI_RE = re.compile(
     flags=re.UNICODE,
 )
 
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL | re.IGNORECASE)
+LEADING_META_PREAMBLE_RE = re.compile(
+    r"^(?:The user shared\b.*?(?:friendly AI assistant\.|confirming I received it\.)\s*)+",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_ZIP_FILES = 25
 MAX_ZIP_UNCOMPRESSED_BYTES = 60 * 1024 * 1024
 MAX_CHARS_PER_FILE = 6_000
 MAX_TOTAL_CONTEXT_CHARS = 12_000
+MAX_DECODED_CONTEXT_B64_CHARS = 200_000
 MAX_FORWARD_IMAGES = 2
 
 CORS_HEADERS = {
@@ -107,11 +115,56 @@ def _sse_event(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
 
+def _clean_reply_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = THINK_BLOCK_RE.sub("", text)
+    cleaned = cleaned.replace("<think>", "").replace("</think>", "")
+    cleaned = LEADING_META_PREAMBLE_RE.sub("", cleaned)
+    return cleaned.lstrip()
+
+
+def _sanitize_json_payload(raw: bytes) -> bytes:
+    if not raw:
+        return raw
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return raw
+    if not isinstance(parsed, dict):
+        return raw
+    parsed.pop("thinking", None)
+    parsed.pop("reasoning", None)
+    for key in ("reply", "response", "message"):
+        if isinstance(parsed.get(key), str):
+            parsed[key] = _clean_reply_text(parsed[key])
+    return json.dumps(parsed).encode("utf-8")
+
+
 def _clip_text(text: str, limit: int = MAX_CHARS_PER_FILE) -> str:
     cleaned = (text or "").strip()
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[:limit] + "\n...[truncated]..."
+
+
+def _decode_context_b64_payload(payload: dict[str, Any]) -> None:
+    raw_b64 = payload.get("context_b64")
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        return
+    if len(raw_b64) > MAX_DECODED_CONTEXT_B64_CHARS:
+        payload.pop("context_b64", None)
+        return
+    try:
+        padded = raw_b64.strip()
+        padded += "=" * (-len(padded) % 4)
+        decoded = base64.b64decode(padded, validate=False).decode("utf-8", errors="replace")
+        existing = payload.get("context_text")
+        merged = f"{existing}\n\n{decoded}" if isinstance(existing, str) and existing.strip() else decoded
+        payload["context_text"] = _clip_text(merged, MAX_TOTAL_CONTEXT_CHARS)
+        payload.pop("context_b64", None)
+    except Exception as exc:
+        print(f"[ROUTER-WARN] context_b64 decode failed: {exc}")
 
 
 def _strip_inline_data_images_from_messages(messages: Any) -> Any:
@@ -147,6 +200,8 @@ def _normalize_image_payload(raw_body: bytes, route_label: str) -> bytes:
 
     if not isinstance(payload, dict):
         return raw_body
+
+    _decode_context_b64_payload(payload)
 
     raw_images = payload.get("images")
     images = [x.strip() for x in raw_images if isinstance(x, str) and x.strip()] if isinstance(raw_images, list) else []
@@ -314,7 +369,8 @@ async def forward_json(path: str, request: Request, body_override: Optional[byte
         if r.status_code >= 400:
             snippet = r.text[:400] if r.text else ""
             print(f"[ROUTER-ERR] {path} upstream_status={r.status_code} snippet={snippet!r}")
-        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers=CORS_HEADERS)
+        out_body = _sanitize_json_payload(r.content) if "application/json" in (r.headers.get("content-type") or "") else r.content
+        return Response(content=out_body, status_code=r.status_code, media_type="application/json", headers=CORS_HEADERS)
     except httpx.TimeoutException as e:
         print(f"[ROUTER-ERR] {path} timeout: {type(e).__name__}: {e}")
         return JSONResponse(status_code=504, content={"error": f"GPU worker timeout: {type(e).__name__}"}, headers=CORS_HEADERS)
@@ -350,7 +406,6 @@ async def chat_stream_proxy(request: Request):
         return StreamingResponse(offline_gen(), media_type="text/event-stream", headers=headers)
 
     async def event_generator():
-        # Immediately flush headers and an SSE comment so Render/Cloudflare never drops with a headerless 502
         yield ": connected\n\n"
         queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
 
@@ -387,7 +442,7 @@ async def chat_stream_proxy(request: Request):
                                 return
 
                             data = fallback_resp.json() if fallback_resp.content else {}
-                            reply_text = (
+                            reply_text = _clean_reply_text(
                                 data.get("reply")
                                 or data.get("response")
                                 or data.get("message")
@@ -400,7 +455,6 @@ async def chat_stream_proxy(request: Request):
                                     "done",
                                     {
                                         "reply": reply_text,
-                                        "thinking": data.get("thinking"),
                                         "model": data.get("model"),
                                         "tier": data.get("tier"),
                                         "tools_used": data.get("tools_used"),
@@ -425,9 +479,40 @@ async def chat_stream_proxy(request: Request):
                             )
                             return
 
+                        buffer = ""
+                        current_event = ""
                         async for chunk in upstream.aiter_bytes():
-                            if chunk:
-                                await queue.put(chunk.decode("utf-8", errors="replace"))
+                            if not chunk:
+                                continue
+                            buffer += chunk.decode("utf-8", errors="replace")
+                            while "\n" in buffer:
+                                line, buffer = buffer.split("\n", 1)
+                                stripped = line.rstrip("\r")
+                                if stripped.startswith("event:"):
+                                    current_event = stripped[6:].strip()
+                                    if current_event in {"thinking", "reasoning"}:
+                                        continue
+                                    await queue.put(stripped + "\n")
+                                elif stripped.startswith("data:"):
+                                    if current_event in {"thinking", "reasoning"}:
+                                        continue
+                                    raw_data = stripped[5:].strip()
+                                    try:
+                                        obj = json.loads(raw_data)
+                                        if isinstance(obj, dict):
+                                            obj.pop("thinking", None)
+                                            obj.pop("reasoning", None)
+                                            for key in ("text", "delta", "reply", "response", "message"):
+                                                if isinstance(obj.get(key), str):
+                                                    obj[key] = _clean_reply_text(obj[key])
+                                            raw_data = json.dumps(obj)
+                                    except Exception:
+                                        raw_data = _clean_reply_text(raw_data)
+                                    await queue.put(f"data: {raw_data}\n")
+                                else:
+                                    if stripped == "":
+                                        current_event = ""
+                                    await queue.put(stripped + "\n")
             except Exception as exc:
                 print(f"[ROUTER-ERR] /chat/stream {type(exc).__name__}: {exc}")
                 await queue.put(_sse_event("error", {"message": f"GPU worker offline: {exc}"}))
@@ -514,11 +599,15 @@ async def ingest_files(files: List[UploadFile] = File(...)):
                 manifest.append({"file": name, "bytes": len(raw)})
                 chunks.append(f"=== FILE: {name} ===\n{_extract_bytes(name, raw)}")
 
+    clipped_context = _clip_text("\n\n".join(chunks), MAX_TOTAL_CONTEXT_CHARS)
+    context_b64 = base64.b64encode(clipped_context.encode("utf-8")).decode("ascii") if clipped_context else ""
+
     return JSONResponse(
         content={
             "manifest": manifest,
             "warnings": warnings,
-            "context_text": _clip_text("\n\n".join(chunks), MAX_TOTAL_CONTEXT_CHARS),
+            "context_text": clipped_context,
+            "context_b64": context_b64,
         },
         headers=CORS_HEADERS,
     )
@@ -621,7 +710,7 @@ async def widget_chat(
                 headers=CORS_HEADERS,
             )
         data = r.json()
-        reply = data.get("reply") or data.get("response") or data.get("message") or ""
+        reply = _clean_reply_text(data.get("reply") or data.get("response") or data.get("message") or "")
         return JSONResponse(content={"reply": reply}, headers=CORS_HEADERS)
     except HTTPException:
         raise
@@ -678,6 +767,7 @@ async def multimodal_proxy(
     try:
         async with httpx.AsyncClient(timeout=240.0) as client:
             r = await client.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files)
-        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers=CORS_HEADERS)
+        out_body = _sanitize_json_payload(r.content) if "application/json" in (r.headers.get("content-type") or "") else r.content
+        return Response(content=out_body, status_code=r.status_code, media_type="application/json", headers=CORS_HEADERS)
     except Exception as e:
         return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"}, headers=CORS_HEADERS)
