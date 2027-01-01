@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, List, Optional
+import zipfile
 
 import edge_tts
 import httpx
@@ -30,6 +32,17 @@ EMOJI_RE = re.compile(
     "\U00002702-\U000027B0\U000024C2-\U0001F251\uFE0F\u200D]+",
     flags=re.UNICODE,
 )
+
+MAX_FILE_BYTES = 25 * 1024 * 1024
+MAX_ZIP_FILES = 25
+MAX_ZIP_UNCOMPRESSED_BYTES = 60 * 1024 * 1024
+MAX_CHARS_PER_FILE = 12_000
+MAX_TOTAL_CONTEXT_CHARS = 45_000
+
+TEXT_EXTS = {
+    ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".html", ".css", ".sql", ".sh", ".log", ".ini", ".toml",
+}
 
 app = FastAPI()
 app.add_middleware(
@@ -73,6 +86,61 @@ def gpu_reachable() -> bool:
 
 def _sse_event(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
+
+
+def _clip_text(text: str, limit: int = MAX_CHARS_PER_FILE) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[:limit] + "\n...[truncated]..."
+
+
+def _extract_bytes(filename: str, data: bytes) -> str:
+    ext = Path(filename).suffix.lower()
+    if ext in TEXT_EXTS:
+        return _clip_text(data.decode("utf-8", errors="replace"))
+    if ext == ".pdf":
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(data))
+            pages = [
+                f"[Page {idx + 1}]\n{page.extract_text() or ''}"
+                for idx, page in enumerate(reader.pages[:30])
+            ]
+            return _clip_text("\n\n".join(pages))
+        except Exception as exc:
+            return f"[PDF parse error: {exc}]"
+    if ext == ".docx":
+        try:
+            import docx
+
+            doc = docx.Document(io.BytesIO(data))
+            lines = [p.text for p in doc.paragraphs if p.text.strip()]
+            return _clip_text("\n".join(lines))
+        except Exception as exc:
+            return f"[DOCX parse error: {exc}]"
+    if ext in {".xlsx", ".xlsm"}:
+        try:
+            import openpyxl
+
+            wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
+            sheets = []
+            for sheet_name in wb.sheetnames[:8]:
+                ws = wb[sheet_name]
+                rows = [
+                    ["" if v is None else str(v) for v in row]
+                    for row in ws.iter_rows(max_row=60, max_col=20, values_only=True)
+                ]
+                sheets.append(f"[Sheet: {sheet_name}]\n" + "\n".join(" | ".join(r) for r in rows))
+            return _clip_text("\n\n".join(sheets))
+        except Exception as exc:
+            return f"[XLSX parse error: {exc}]"
+    if ext in {".accdb", ".mdb"}:
+        return "[Access database detected: export tables to CSV or XLSX first for analysis.]"
+    if ext in {".mp4", ".mov", ".webm", ".mkv", ".avi"}:
+        return f"[Video file ({ext}): extract keyframes via ffmpeg to inspect visually.]"
+    return f"[Binary or unsupported format ({ext or 'unknown'}): {len(data)} bytes]"
 
 
 @app.get("/widget.js")
@@ -267,6 +335,72 @@ async def chat_stream_proxy(request: Request):
             yield _sse_event("error", {"message": f"GPU worker offline: {exc}"})
 
     return StreamingResponse(event_generator(), media_type="text/event-stream", headers=headers)
+
+
+@app.post("/ingest/files")
+async def ingest_files(files: List[UploadFile] = File(...)):
+    manifest: List[dict[str, Any]] = []
+    chunks: List[str] = []
+    warnings: List[str] = []
+    total_uncompressed = 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp).resolve()
+        for up in files:
+            raw = await up.read()
+            name = Path(up.filename or "file").name
+            if len(raw) > MAX_FILE_BYTES:
+                warnings.append(f"{name}: exceeds {MAX_FILE_BYTES // (1024 * 1024)}MB limit")
+                continue
+
+            if name.lower().endswith(".zip"):
+                zip_path = tmp_root / "archive.zip"
+                zip_path.write_bytes(raw)
+                try:
+                    with zipfile.ZipFile(zip_path) as zf:
+                        entries = [
+                            info
+                            for info in zf.infolist()
+                            if not info.is_dir() and not info.filename.startswith("__MACOSX")
+                        ]
+                        entry_names: List[str] = []
+                        inner_chunks: List[str] = []
+
+                        for info in entries[:MAX_ZIP_FILES]:
+                            rel_path = Path(info.filename)
+                            if rel_path.is_absolute() or ".." in rel_path.parts:
+                                warnings.append(f"{name}: skipped unsafe path {info.filename}")
+                                continue
+                            total_uncompressed += info.file_size
+                            if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+                                warnings.append(f"{name}: stopped extraction at archive size cap")
+                                break
+                            entry_names.append(info.filename)
+                            inner_data = zf.read(info)
+                            extracted = _extract_bytes(rel_path.name, inner_data)
+                            inner_chunks.append(f"--- ZIP ENTRY: {info.filename} ---\n{extracted}")
+
+                        manifest.append(
+                            {
+                                "file": name,
+                                "entries": entry_names,
+                                "total_entries": len(entries),
+                            }
+                        )
+                        chunks.append(
+                            f"=== ARCHIVE: {name} ===\n" + _clip_text("\n\n".join(inner_chunks), 30_000)
+                        )
+                except Exception as exc:
+                    warnings.append(f"{name}: invalid or unreadable zip ({exc})")
+            else:
+                manifest.append({"file": name, "bytes": len(raw)})
+                chunks.append(f"=== FILE: {name} ===\n{_extract_bytes(name, raw)}")
+
+    return {
+        "manifest": manifest,
+        "warnings": warnings,
+        "context_text": _clip_text("\n\n".join(chunks), MAX_TOTAL_CONTEXT_CHARS),
+    }
 
 
 async def _lookup_client(api_key: str) -> dict:
