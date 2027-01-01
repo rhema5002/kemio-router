@@ -20,8 +20,11 @@ from pydantic import BaseModel, Field
 
 GPU_BACKEND_URL = os.getenv("GPU_BACKEND_URL", "").rstrip("/")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
-SUPABASE_URL = os.getenv("SUPABASE_URL", "https://dmrfzusxyrywygmntvru.supabase.co").rstrip("/")
-SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+
+# Supabase is used strictly for widget tenant/config lookups; Firebase handles main Kemio AI auth/data.
+RAW_SUPABASE_URL = os.getenv("SUPABASE_URL", "https://dmrfzusxyrywygmntvru.supabase.co").strip().rstrip("/")
+SUPABASE_URL = RAW_SUPABASE_URL[:-8] if RAW_SUPABASE_URL.endswith("/rest/v1") else RAW_SUPABASE_URL
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 
 WIDGET_JS_CANDIDATES = [
     Path(__file__).resolve().parent / "static" / "widget.js",
@@ -307,6 +310,7 @@ def health():
         "status": "Kemio 24/7 Edge Router online",
         "gpu_configured": bool(GPU_BACKEND_URL),
         "gpu_online": gpu_reachable(),
+        "supabase_widget_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY),
     }
 
 
@@ -615,9 +619,13 @@ async def ingest_files(files: List[UploadFile] = File(...)):
 
 async def _lookup_client(api_key: str) -> dict | JSONResponse:
     if not api_key:
-        raise HTTPException(status_code=401, detail="Missing API key")
+        return JSONResponse(status_code=401, content={"error": "Missing API key"}, headers=CORS_HEADERS)
     if not SUPABASE_SERVICE_ROLE_KEY:
-        raise HTTPException(status_code=500, detail="Supabase service role key not configured")
+        return JSONResponse(
+            status_code=500,
+            content={"error": "Supabase service role key not configured"},
+            headers=CORS_HEADERS,
+        )
 
     url = f"{SUPABASE_URL}/rest/v1/clients"
     headers = {
@@ -635,7 +643,16 @@ async def _lookup_client(api_key: str) -> dict | JSONResponse:
         resp = await client.get(url, headers=headers, params=params)
 
     if resp.status_code != 200:
-        return JSONResponse(status_code=502, content={"error": "Failed to verify client key"}, headers=CORS_HEADERS)
+        print(f"[SUPABASE-ERR] url={resp.url} status={resp.status_code} body={resp.text[:300]!r}")
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error": "Failed to verify client key",
+                "supabase_status": resp.status_code,
+                "detail": resp.text[:200],
+            },
+            headers=CORS_HEADERS,
+        )
 
     rows = resp.json()
     if not rows:
@@ -704,6 +721,7 @@ async def widget_chat(
                 },
             )
         if r.status_code != 200:
+            print(f"[WIDGET-GPU-ERR] status={r.status_code} body={r.text[:300]!r}")
             return JSONResponse(
                 status_code=502,
                 content={"error": "GPU worker error", "status": r.status_code},
