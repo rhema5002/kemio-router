@@ -199,13 +199,27 @@ async def widget_chat(req: WidgetChatReq, x_api_key: str = Header(..., alias="X-
         f"Answer concisely and accurately using only the company info below when relevant.\n\n"
         f"Company Info:\n{tenant.get('company_info') or 'None provided.'}"
     )
-    history = [{"role": m.role, "content": m.content} for m in req.history[-6:]]
+    recent_history = req.history[-6:]
+    history = [{"role": m.role, "content": m.content} for m in recent_history]
     messages = [{"role": "system", "content": system_prompt}, *history, {"role": "user", "content": req.message}]
+
+    history_lines = "\n".join(f"{m.role.upper()}: {m.content}" for m in recent_history)
+    prompt_message = (
+        f"[Tenant: {tenant['brand_name']}]\n"
+        f"[Company Info]\n{tenant.get('company_info') or 'None provided.'}\n\n"
+        + (f"[Recent Chat]\n{history_lines}\n\n" if history_lines else "")
+        + f"[Customer Question]\n{req.message}"
+    )
 
     try:
         r = requests.post(
             f"{GPU_BACKEND_URL}/chat",
-            json={"messages": messages, "max_tokens": 350, "temperature": 0.4},
+            json={
+                "message": prompt_message,
+                "messages": messages,
+                "max_tokens": 350,
+                "temperature": 0.4,
+            },
             timeout=180,
         )
         if r.status_code != 200:
