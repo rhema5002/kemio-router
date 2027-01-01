@@ -4,3 +4,6 @@ edge-tts==7.0.0
 requests==2.32.3
 python-multipart==0.0.20
 httpx==0.28.1
+pypdf
+python-docx
+openpyxl
