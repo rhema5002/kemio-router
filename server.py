@@ -1,8 +1,9 @@
 import io
+import json
 import os
 from pathlib import Path
 import re
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import edge_tts
 import httpx
@@ -68,6 +69,10 @@ def gpu_reachable() -> bool:
         return r.status_code == 200
     except Exception:
         return False
+
+
+def _sse_event(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
 
 @app.get("/widget.js")
@@ -163,6 +168,105 @@ async def forward_json(path: str, request: Request):
 @app.post("/chat")
 async def chat_proxy(request: Request):
     return await forward_json("/chat", request)
+
+
+@app.post("/chat/stream")
+async def chat_stream_proxy(request: Request):
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except Exception:
+        payload = {}
+
+    if isinstance(payload, dict):
+        images = payload.get("images")
+        if isinstance(images, list) and images and not payload.get("image"):
+            payload["image"] = images[0]
+        raw_body = json.dumps(payload).encode("utf-8")
+
+    headers = {
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+
+    if not GPU_BACKEND_URL:
+        async def offline_gen():
+            yield _sse_event("error", {"message": "Colab GPU backend URL not set yet."})
+
+        return StreamingResponse(offline_gen(), media_type="text/event-stream", headers=headers)
+
+    async def event_generator():
+        try:
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                async with client.stream(
+                    "POST",
+                    f"{GPU_BACKEND_URL}/chat/stream",
+                    content=raw_body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                    },
+                ) as upstream:
+                    if upstream.status_code in (404, 405):
+                        fallback_resp = await client.post(
+                            f"{GPU_BACKEND_URL}/chat",
+                            content=raw_body,
+                            headers={"Content-Type": "application/json"},
+                        )
+                        if fallback_resp.status_code != 200:
+                            yield _sse_event(
+                                "error",
+                                {
+                                    "message": f"GPU worker error ({fallback_resp.status_code})",
+                                    "status": fallback_resp.status_code,
+                                },
+                            )
+                            return
+
+                        data = fallback_resp.json() if fallback_resp.content else {}
+                        reply_text = (
+                            data.get("reply")
+                            or data.get("response")
+                            or data.get("message")
+                            or ""
+                        )
+                        if reply_text:
+                            yield _sse_event("delta", {"text": reply_text})
+                        yield _sse_event(
+                            "done",
+                            {
+                                "reply": reply_text,
+                                "thinking": data.get("thinking"),
+                                "model": data.get("model"),
+                                "tier": data.get("tier"),
+                                "tools_used": data.get("tools_used"),
+                                "artifacts": data.get("artifacts"),
+                                "sources": data.get("sources"),
+                            },
+                        )
+                        return
+
+                    if upstream.status_code != 200:
+                        err_body = (await upstream.aread()).decode("utf-8", errors="replace")
+                        yield _sse_event(
+                            "error",
+                            {
+                                "message": err_body or f"Stream error ({upstream.status_code})",
+                                "status": upstream.status_code,
+                            },
+                        )
+                        return
+
+                    async for chunk in upstream.aiter_bytes():
+                        if await request.is_disconnected():
+                            break
+                        if chunk:
+                            yield chunk.decode("utf-8", errors="replace")
+        except Exception as exc:
+            yield _sse_event("error", {"message": f"GPU worker offline: {exc}"})
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers=headers)
 
 
 async def _lookup_client(api_key: str) -> dict:
