@@ -48,6 +48,19 @@ LEAKED_PLAN_RE = re.compile(
     r"^(?:Okay,\s*let me look at this\..*?|First,\s+I'll\b.*?|Let me trace\b.*?)(?=\n(?:#{1,3}\s|\*\*|```)|\Z)",
     flags=re.DOTALL | re.IGNORECASE,
 )
+LEAKED_META_LINE_RE = re.compile(
+    r"^(?:"
+    r"the user'?s? question\b.*|"
+    r"the question references\b.*|"
+    r"per my grounding rules\b.*|"
+    r"i should be direct\b.*|"
+    r"i'?ll keep it (?:friendly|simple|direct)\b.*|"
+    r"let me check\b.*|"
+    r"no markdown,?\s+just\b.*|"
+    r"no need for technical jargon\b.*"
+    r")$",
+    flags=re.IGNORECASE,
+)
 FAKE_LOCAL_PATH_RE = re.compile(r"file:///Users/[^\s\)\]]+", flags=re.IGNORECASE)
 HALLUCINATED_REST_V2_RE = re.compile(r"/rest/v2\b", flags=re.IGNORECASE)
 
@@ -124,13 +137,24 @@ def _sse_event(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
 
-def _clean_reply_text(text: str, source_context: str = "") -> str:
+def _clean_reply_text(text: str, source_context: str = "", strip_meta_lines: bool = False) -> str:
     if not text:
         return ""
     cleaned = THINK_BLOCK_RE.sub("", text)
     cleaned = cleaned.replace("<think>", "").replace("</think>", "")
     cleaned = LEADING_META_PREAMBLE_RE.sub("", cleaned)
     cleaned = LEAKED_PLAN_RE.sub("", cleaned)
+
+    if strip_meta_lines:
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+        if lines:
+            filtered = [
+                ln for ln in lines
+                if not LEAKED_META_LINE_RE.match(ln)
+                and "without revealing internal instructions" not in ln.lower()
+                and "per my grounding rules" not in ln.lower()
+            ]
+            cleaned = "\n".join(filtered) if filtered else lines[-1]
 
     src_lower = (source_context or "").lower()
     if "file:///users/" not in src_lower:
@@ -715,8 +739,10 @@ async def widget_chat(
             return JSONResponse(status_code=503, content={"error": "GPU worker offline."}, headers=CORS_HEADERS)
 
         system_prompt = (
-            f"You are the official AI assistant for {tenant['brand_name']}. "
-            f"Answer concisely and accurately using only the company info below when relevant.\n\n"
+            f"You are the official customer support assistant for {tenant['brand_name']}. "
+            f"Reply directly to the customer in 1-3 short, friendly sentences using ONLY the Company Info below. "
+            f"If the info does not cover their question, politely say you don't have live store details and direct them to {tenant['brand_name']} support. "
+            f"Never mention grounding rules, instructions, context checks, or internal reasoning.\n\n"
             f"Company Info:\n{tenant.get('company_info') or 'None provided.'}"
         )
         recent_history = req.history[-6:]
@@ -752,6 +778,7 @@ async def widget_chat(
         reply = _clean_reply_text(
             data.get("reply") or data.get("response") or data.get("message") or "",
             source_context=prompt_message,
+            strip_meta_lines=True,
         )
         return JSONResponse(content={"reply": reply}, headers=CORS_HEADERS)
     except HTTPException:
