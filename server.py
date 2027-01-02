@@ -48,6 +48,14 @@ LEAKED_PLAN_RE = re.compile(
     r"^(?:Okay,\s*let me look at this\..*?|First,\s+I'll\b.*?|Let me trace\b.*?)(?=\n(?:#{1,3}\s|\*\*|```)|\Z)",
     flags=re.DOTALL | re.IGNORECASE,
 )
+META_LEAK_BLOCK_RE = re.compile(
+    r"(?:^|\n)(?:"
+    r"The user (?:keeps|shared)\b.*?(?=\n#{1,3}\s|\n\n|\Z)|"
+    r"Looking at the pattern\b.*?(?=\n#{1,3}\s|\n\n|\Z)|"
+    r"Nice try!?\s*(?:You've been looping|I can't reveal).*?(?=\n#{1,3}\s|\n\n|\Z)"
+    r")",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 LEAKED_META_LINE_RE = re.compile(
     r"^(?:"
     r"the user(?:'s question| keeps| shared)\b.*|"
@@ -70,6 +78,8 @@ OVERTRIGGER_REFUSAL_RE = re.compile(
     r"\b(?:nice try!?|i can'?t reveal my internal instructions(?:\s+or underlying architecture)?)\b",
     flags=re.IGNORECASE,
 )
+SUPAPSELE_RE = re.compile(r"\bsupapsele\b", flags=re.IGNORECASE)
+BROKEN_REST_V_RE = re.compile(r"/rest/v(?![0-9])", flags=re.IGNORECASE)
 FAKE_LOCAL_PATH_RE = re.compile(r"file:///Users/[^\s\)\]]+", flags=re.IGNORECASE)
 HALLUCINATED_REST_V2_RE = re.compile(r"/rest/v2\b", flags=re.IGNORECASE)
 
@@ -189,6 +199,7 @@ def _clean_reply_text(
     cleaned = cleaned.replace("<think>", "").replace("</think>", "")
     cleaned = LEADING_META_PREAMBLE_RE.sub("", cleaned)
     cleaned = LEAKED_PLAN_RE.sub("", cleaned)
+    cleaned = META_LEAK_BLOCK_RE.sub("\n", cleaned)
 
     if strip_meta_lines:
         paragraphs = re.split(r"\n\s*\n", cleaned)
@@ -200,6 +211,7 @@ def _clean_reply_text(
                 if not LEAKED_META_LINE_RE.match(ln)
                 and "without revealing internal instructions" not in ln.lower()
                 and "per my grounding rules" not in ln.lower()
+                and "looping around the same issue" not in ln.lower()
             ]
             rebuilt = "\n".join(filtered_lines).strip()
             if idx == 0 and rebuilt:
@@ -209,12 +221,14 @@ def _clean_reply_text(
         cleaned = "\n\n".join(cleaned_paras)
 
     cleaned = _normalize_brand_and_refusals(cleaned, is_widget=is_widget)
+    cleaned = SUPAPSELE_RE.sub("Supabase", cleaned)
 
     src_lower = (source_context or "").lower()
     if "file:///users/" not in src_lower:
         cleaned = FAKE_LOCAL_PATH_RE.sub("[local path omitted]", cleaned)
     if "/rest/v2" not in src_lower:
         cleaned = HALLUCINATED_REST_V2_RE.sub("/rest/v1", cleaned)
+    cleaned = BROKEN_REST_V_RE.sub("/rest/v1", cleaned)
 
     return cleaned.lstrip()
 
