@@ -41,7 +41,7 @@ EMOJI_RE = re.compile(
 
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL | re.IGNORECASE)
 LEADING_META_PREAMBLE_RE = re.compile(
-    r"^(?:The user shared\b.*?(?:friendly AI assistant\.|confirming I received it\.)\s*)+",
+    r"^(?:The user (?:shared|keeps)\b.*?(?:friendly AI assistant\.|confirming I received it\.|working solution\.)\s*)+",
     flags=re.DOTALL | re.IGNORECASE,
 )
 LEAKED_PLAN_RE = re.compile(
@@ -50,11 +50,12 @@ LEAKED_PLAN_RE = re.compile(
 )
 LEAKED_META_LINE_RE = re.compile(
     r"^(?:"
-    r"the user'?s? question\b.*|"
+    r"the user(?:'s question| keeps| shared)\b.*|"
     r"the question references\b.*|"
+    r"looking at the pattern\b.*|"
     r"per my grounding rules\b.*|"
     r"i should be direct\b.*|"
-    r"i'?ll keep it (?:friendly|simple|direct)\b.*|"
+    r"i'?ll (?:keep it|skip the long preamble)\b.*|"
     r"let me check\b.*|"
     r"no markdown,?\s+just\b.*|"
     r"no need for technical jargon\b.*"
@@ -67,8 +68,8 @@ HALLUCINATED_REST_V2_RE = re.compile(r"/rest/v2\b", flags=re.IGNORECASE)
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_ZIP_FILES = 25
 MAX_ZIP_UNCOMPRESSED_BYTES = 60 * 1024 * 1024
-MAX_CHARS_PER_FILE = 6_000
-MAX_TOTAL_CONTEXT_CHARS = 12_000
+MAX_CHARS_PER_FILE = 15_000
+MAX_TOTAL_CONTEXT_CHARS = 18_000
 MAX_DECODED_CONTEXT_B64_CHARS = 200_000
 MAX_FORWARD_IMAGES = 2
 
@@ -137,7 +138,27 @@ def _sse_event(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
 
-def _clean_reply_text(text: str, source_context: str = "", strip_meta_lines: bool = False) -> str:
+def _strip_meta_sentences(paragraph: str) -> str:
+    # Remove leading meta-commentary sentences even when packed into a single paragraph
+    sentences = re.split(r"(?<=[.!?])\s+", paragraph.strip())
+    kept = []
+    dropping = True
+    for s in sentences:
+        low = s.strip().lower()
+        is_meta = (
+            bool(LEAKED_META_LINE_RE.match(s.strip()))
+            or low.startswith("nice try!")
+            or "without revealing internal instructions" in low
+            or "per my grounding rules" in low
+        )
+        if dropping and is_meta:
+            continue
+        dropping = False
+        kept.append(s)
+    return " ".join(kept).strip()
+
+
+def _clean_reply_text(text: str, source_context: str = "", strip_meta_lines: bool = True) -> str:
     if not text:
         return ""
     cleaned = THINK_BLOCK_RE.sub("", text)
@@ -146,15 +167,22 @@ def _clean_reply_text(text: str, source_context: str = "", strip_meta_lines: boo
     cleaned = LEAKED_PLAN_RE.sub("", cleaned)
 
     if strip_meta_lines:
-        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-        if lines:
-            filtered = [
+        paragraphs = re.split(r"\n\s*\n", cleaned)
+        cleaned_paras = []
+        for idx, para in enumerate(paragraphs):
+            lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+            filtered_lines = [
                 ln for ln in lines
                 if not LEAKED_META_LINE_RE.match(ln)
                 and "without revealing internal instructions" not in ln.lower()
                 and "per my grounding rules" not in ln.lower()
             ]
-            cleaned = "\n".join(filtered) if filtered else lines[-1]
+            rebuilt = "\n".join(filtered_lines).strip()
+            if idx == 0 and rebuilt:
+                rebuilt = _strip_meta_sentences(rebuilt)
+            if rebuilt:
+                cleaned_paras.append(rebuilt)
+        cleaned = "\n\n".join(cleaned_paras)
 
     src_lower = (source_context or "").lower()
     if "file:///users/" not in src_lower:
