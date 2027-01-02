@@ -44,6 +44,12 @@ LEADING_META_PREAMBLE_RE = re.compile(
     r"^(?:The user shared\b.*?(?:friendly AI assistant\.|confirming I received it\.)\s*)+",
     flags=re.DOTALL | re.IGNORECASE,
 )
+LEAKED_PLAN_RE = re.compile(
+    r"^(?:Okay,\s*let me look at this\..*?|First,\s+I'll\b.*?|Let me trace\b.*?)(?=\n(?:#{1,3}\s|\*\*|```)|\Z)",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+FAKE_LOCAL_PATH_RE = re.compile(r"file:///Users/[^\s\)\]]+", flags=re.IGNORECASE)
+HALLUCINATED_REST_V2_RE = re.compile(r"/rest/v2\b", flags=re.IGNORECASE)
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_ZIP_FILES = 25
@@ -118,16 +124,24 @@ def _sse_event(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
 
-def _clean_reply_text(text: str) -> str:
+def _clean_reply_text(text: str, source_context: str = "") -> str:
     if not text:
         return ""
     cleaned = THINK_BLOCK_RE.sub("", text)
     cleaned = cleaned.replace("<think>", "").replace("</think>", "")
     cleaned = LEADING_META_PREAMBLE_RE.sub("", cleaned)
+    cleaned = LEAKED_PLAN_RE.sub("", cleaned)
+
+    src_lower = (source_context or "").lower()
+    if "file:///users/" not in src_lower:
+        cleaned = FAKE_LOCAL_PATH_RE.sub("[local path omitted]", cleaned)
+    if "/rest/v2" not in src_lower:
+        cleaned = HALLUCINATED_REST_V2_RE.sub("/rest/v1", cleaned)
+
     return cleaned.lstrip()
 
 
-def _sanitize_json_payload(raw: bytes) -> bytes:
+def _sanitize_json_payload(raw: bytes, source_context: str = "") -> bytes:
     if not raw:
         return raw
     try:
@@ -140,7 +154,7 @@ def _sanitize_json_payload(raw: bytes) -> bytes:
     parsed.pop("reasoning", None)
     for key in ("reply", "response", "message"):
         if isinstance(parsed.get(key), str):
-            parsed[key] = _clean_reply_text(parsed[key])
+            parsed[key] = _clean_reply_text(parsed[key], source_context=source_context)
     return json.dumps(parsed).encode("utf-8")
 
 
@@ -362,6 +376,7 @@ async def forward_json(path: str, request: Request, body_override: Optional[byte
     if not GPU_BACKEND_URL:
         return JSONResponse(status_code=503, content={"error": "Colab GPU backend URL not set yet."}, headers=CORS_HEADERS)
     body = body_override if body_override is not None else await request.body()
+    source_context = body.decode("utf-8", errors="ignore")[:6000]
     timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -373,7 +388,11 @@ async def forward_json(path: str, request: Request, body_override: Optional[byte
         if r.status_code >= 400:
             snippet = r.text[:400] if r.text else ""
             print(f"[ROUTER-ERR] {path} upstream_status={r.status_code} snippet={snippet!r}")
-        out_body = _sanitize_json_payload(r.content) if "application/json" in (r.headers.get("content-type") or "") else r.content
+        out_body = (
+            _sanitize_json_payload(r.content, source_context=source_context)
+            if "application/json" in (r.headers.get("content-type") or "")
+            else r.content
+        )
         return Response(content=out_body, status_code=r.status_code, media_type="application/json", headers=CORS_HEADERS)
     except httpx.TimeoutException as e:
         print(f"[ROUTER-ERR] {path} timeout: {type(e).__name__}: {e}")
@@ -395,6 +414,7 @@ async def chat_proxy(request: Request):
 async def chat_stream_proxy(request: Request):
     raw_body = await request.body()
     normalized_body = _normalize_image_payload(raw_body, "/chat/stream")
+    source_context = normalized_body.decode("utf-8", errors="ignore")[:6000]
 
     headers = {
         "Cache-Control": "no-cache, no-transform",
@@ -450,7 +470,8 @@ async def chat_stream_proxy(request: Request):
                                 data.get("reply")
                                 or data.get("response")
                                 or data.get("message")
-                                or ""
+                                or "",
+                                source_context=source_context,
                             )
                             if reply_text:
                                 await queue.put(_sse_event("delta", {"text": reply_text}))
@@ -508,10 +529,10 @@ async def chat_stream_proxy(request: Request):
                                             obj.pop("reasoning", None)
                                             for key in ("text", "delta", "reply", "response", "message"):
                                                 if isinstance(obj.get(key), str):
-                                                    obj[key] = _clean_reply_text(obj[key])
+                                                    obj[key] = _clean_reply_text(obj[key], source_context=source_context)
                                             raw_data = json.dumps(obj)
                                     except Exception:
-                                        raw_data = _clean_reply_text(raw_data)
+                                        raw_data = _clean_reply_text(raw_data, source_context=source_context)
                                     await queue.put(f"data: {raw_data}\n")
                                 else:
                                     if stripped == "":
@@ -728,7 +749,10 @@ async def widget_chat(
                 headers=CORS_HEADERS,
             )
         data = r.json()
-        reply = _clean_reply_text(data.get("reply") or data.get("response") or data.get("message") or "")
+        reply = _clean_reply_text(
+            data.get("reply") or data.get("response") or data.get("message") or "",
+            source_context=prompt_message,
+        )
         return JSONResponse(content={"reply": reply}, headers=CORS_HEADERS)
     except HTTPException:
         raise
@@ -785,7 +809,11 @@ async def multimodal_proxy(
     try:
         async with httpx.AsyncClient(timeout=240.0) as client:
             r = await client.post(f"{GPU_BACKEND_URL}/chat/multimodal", data=data, files=files)
-        out_body = _sanitize_json_payload(r.content) if "application/json" in (r.headers.get("content-type") or "") else r.content
+        out_body = (
+            _sanitize_json_payload(r.content, source_context=text[:4000])
+            if "application/json" in (r.headers.get("content-type") or "")
+            else r.content
+        )
         return Response(content=out_body, status_code=r.status_code, media_type="application/json", headers=CORS_HEADERS)
     except Exception as e:
         return JSONResponse(status_code=503, content={"error": f"GPU worker offline: {e}"}, headers=CORS_HEADERS)
