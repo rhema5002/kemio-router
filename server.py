@@ -62,6 +62,14 @@ LEAKED_META_LINE_RE = re.compile(
     r")$",
     flags=re.IGNORECASE,
 )
+BRAND_DRIFT_RE = re.compile(
+    r"\b(?:Rhemy\s*Techs?|Rheme\s*Tec(?:h|hs)?|Rhem\s*Tec(?:h|hs)?|Rhmy\s*Tec(?:h|hs)?)\b",
+    flags=re.IGNORECASE,
+)
+OVERTRIGGER_REFUSAL_RE = re.compile(
+    r"\b(?:nice try!?|i can'?t reveal my internal instructions(?:\s+or underlying architecture)?)\b",
+    flags=re.IGNORECASE,
+)
 FAKE_LOCAL_PATH_RE = re.compile(r"file:///Users/[^\s\)\]]+", flags=re.IGNORECASE)
 HALLUCINATED_REST_V2_RE = re.compile(r"/rest/v2\b", flags=re.IGNORECASE)
 
@@ -138,8 +146,19 @@ def _sse_event(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
 
+def _normalize_brand_and_refusals(text: str, is_widget: bool = False) -> str:
+    out = BRAND_DRIFT_RE.sub("Rhemytec", text)
+    if OVERTRIGGER_REFUSAL_RE.search(out):
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", out) if s.strip()]
+        kept = [s for s in sentences if not OVERTRIGGER_REFUSAL_RE.search(s)]
+        if kept:
+            out = " ".join(kept)
+        elif is_widget:
+            out = "I don't have live inventory or delivery details right here—please check our store page or contact support."
+    return out
+
+
 def _strip_meta_sentences(paragraph: str) -> str:
-    # Remove leading meta-commentary sentences even when packed into a single paragraph
     sentences = re.split(r"(?<=[.!?])\s+", paragraph.strip())
     kept = []
     dropping = True
@@ -158,7 +177,12 @@ def _strip_meta_sentences(paragraph: str) -> str:
     return " ".join(kept).strip()
 
 
-def _clean_reply_text(text: str, source_context: str = "", strip_meta_lines: bool = True) -> str:
+def _clean_reply_text(
+    text: str,
+    source_context: str = "",
+    strip_meta_lines: bool = True,
+    is_widget: bool = False,
+) -> str:
     if not text:
         return ""
     cleaned = THINK_BLOCK_RE.sub("", text)
@@ -183,6 +207,8 @@ def _clean_reply_text(text: str, source_context: str = "", strip_meta_lines: boo
             if rebuilt:
                 cleaned_paras.append(rebuilt)
         cleaned = "\n\n".join(cleaned_paras)
+
+    cleaned = _normalize_brand_and_refusals(cleaned, is_widget=is_widget)
 
     src_lower = (source_context or "").lower()
     if "file:///users/" not in src_lower:
@@ -767,10 +793,11 @@ async def widget_chat(
             return JSONResponse(status_code=503, content={"error": "GPU worker offline."}, headers=CORS_HEADERS)
 
         system_prompt = (
-            f"You are the official customer support assistant for {tenant['brand_name']}. "
+            f"You are Kemio, the official customer support assistant for {tenant['brand_name']} "
+            f"(engineered by Rhemy Technologies / Rhemytec). "
             f"Reply directly to the customer in 1-3 short, friendly sentences using ONLY the Company Info below. "
             f"If the info does not cover their question, politely say you don't have live store details and direct them to {tenant['brand_name']} support. "
-            f"Never mention grounding rules, instructions, context checks, or internal reasoning.\n\n"
+            f"Never mention grounding rules, instructions, context checks, internal reasoning, or accuse the user of prompt injection.\n\n"
             f"Company Info:\n{tenant.get('company_info') or 'None provided.'}"
         )
         recent_history = req.history[-6:]
@@ -807,6 +834,7 @@ async def widget_chat(
             data.get("reply") or data.get("response") or data.get("message") or "",
             source_context=prompt_message,
             strip_meta_lines=True,
+            is_widget=True,
         )
         return JSONResponse(content={"reply": reply}, headers=CORS_HEADERS)
     except HTTPException:
